@@ -1,0 +1,115 @@
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.npmrc
+.pypirc
+.netrc
+credentials.yaml
+credentials.yml
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.mypy_cache/
+.ruff_cache/
+
+# Pytest and coverage artifacts
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# Node.js dependencies and frontend build outputs
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Python packaging outputs
+*.egg-info/
+.eggs/
+
+# Runtime data, tools, and local model artifacts
+data/
+tools/
+local_models/
+ollama_models/
+.ollama/
+*.gguf
+*.bin
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.blob
+
+# SQLite databases and journal/WAL/SHM files
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Private signing keys, PEMs, and credential files
+*.pem
+*.key
+*.priv
+id_ed25519
+id_rsa
+id_ecdsa
+*.seed
+*.ppk
+*.ed25519
+*.p12
+*.pfx
+*.der
+*.crt
+*private*.json
+*signing*.json
+*credentials*.json
+*.secret
+secrets/
+keys/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# IDE and OS personal settings
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+
+# Locally generated demo packages (keep directory tracked via .gitkeep)
+demo/signed/*
+!demo/signed/.gitkeep
