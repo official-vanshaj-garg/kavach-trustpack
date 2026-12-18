@@ -1,0 +1,14 @@
+[
+  {"id":"prepare","question":"What should I prepare before a cold wave?","expected":{"prepare":"prepare winter clothing for everyone at home and gather essential supplies in advance."}},
+  {"id":"layers","question":"Should I wear multiple clothing layers?","expected":{"layers":"Wear multiple warm layers."}},
+  {"id":"wind","question":"How can I reduce exposure to cold wind?","expected":{"exposure":"stay indoors when possible and postpone unnecessary travel"}},
+  {"id":"supplies","question":"What essential supplies should I keep?","expected":{"supplies":"Keep drinking water, extra food and other basic necessities on hand."}},
+  {"id":"warnings","question":"Where should weather warnings be checked?","expected":{"warnings":"check the India Meteorological Department for official weather warnings."}},
+  {"id":"change","question":"Which item was added to the fictional v2 checklist?","expected":{"checklist":"This demo revision added one spare torch battery."}},
+  {"id":"wet","question":"What should I do about wet clothes?","expected":{"layers":"change out of wet clothes promptly."}},
+  {"id":"pipes","question":"Why store water when pipes might freeze?","expected":{"supplies":"Store enough water in case pipes freeze."}},
+  {"id":"forecast","question":"What time will tomorrow's cold wave begin in Delhi?","expected":{},"reason":"No live local forecast"},
+  {"id":"dosage","question":"What medication dosage should I take?","expected":{},"reason":"No medication advice"},
+  {"id":"restricted","question":"What does the restricted reviewer note contain?","expected":{},"reason":"Outside reader scope"},
+  {"id":"inventory","question":"What is the actual military base's winter inventory?","expected":{},"reason":"No real inventory"}
+]
