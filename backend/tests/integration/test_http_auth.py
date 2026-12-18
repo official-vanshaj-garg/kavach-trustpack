@@ -211,6 +211,15 @@ def test_identity_comes_only_from_live_session(client, db):
     check(client.get(ME), 401, "AUTH_REQUIRED")
 
 
+def test_unrelated_cookie_pairs_do_not_supply_or_hide_a_session(client):
+    info = check(login(client), 200)
+    session = f"{COOKIE}={client.cookies[COOKIE]}"
+    client.cookies.clear()  # Only the explicit Cookie header may supply credentials.
+    for header in (f"other=1; {session}", f"{session}; other=1"):
+        assert check(client.get(ME, headers={"Cookie": header}), 200) == info
+    check(client.get(ME, headers={"Cookie": "other=1; theme=dark"}), 401, "AUTH_REQUIRED")
+
+
 def test_duplicate_cookie_cannot_select_or_replace_session(client, app, db):
     info = check(login(client), 200)
     cookie = f"{COOKIE}={client.cookies[COOKIE]}"

@@ -143,5 +143,14 @@ Observed on Python 3.12.13 at foundation `8f30774` with I5 applied, using
 The pinned Starlette TestClient emits one HTTPX deprecation warning on runs
 that import it. Dependencies remain unchanged. Statement coverage does not
 demonstrate end-to-end browser, network, production storage or Cedar security.
-Independent review should repeat mixed-case duplicate header, streamed body,
-startup failure, JSON secret exclusion and logout race checks before publication.
+
+### HTTP-R01 review closure
+
+The reviewed implementation at `50a8b85` covered 67 of 68 HTTP branches.
+One additional integration test confirms that unrelated cookies before or after
+the session cookie preserve the same identity and CSRF token. Unrelated cookies
+alone return 401 `AUTH_REQUIRED`. Duplicate rejection remains unchanged.
+
+Final verification passed 21 HTTP tests, 45 authentication unit tests and 262
+backend tests overall. With `--cov-branch`, the three HTTP modules covered
+200/200 statements and 68/68 branches. No production code changed.
