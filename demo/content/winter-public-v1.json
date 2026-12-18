@@ -1,0 +1,56 @@
+{
+  "collection_id": "winter-public",
+  "version": 1,
+  "access": "public",
+  "title": "Winter preparedness and fictional checklist",
+  "documents": [
+    {
+      "doc_id": "prepare",
+      "title": "Before a cold wave",
+      "source_name": "India Meteorological Department — Dos and Don’ts for Cold Wave (paraphrase)",
+      "source_url": "https://mausam.imd.gov.in/mumbai/mcdata/eng_cwave.pdf",
+      "source_section": "Page 1, Before",
+      "text": "Before a cold wave, prepare winter clothing for everyone at home and gather essential supplies in advance."
+    },
+    {
+      "doc_id": "layers",
+      "title": "Warm layers and dry clothing",
+      "source_name": "India Meteorological Department — Dos and Don’ts for Cold Wave (paraphrase)",
+      "source_url": "https://mausam.imd.gov.in/mumbai/mcdata/eng_cwave.pdf",
+      "source_section": "Page 1, Before and During",
+      "text": "Wear multiple warm layers. Keep clothing dry and change out of wet clothes promptly."
+    },
+    {
+      "doc_id": "exposure",
+      "title": "Reducing exposure to cold wind",
+      "source_name": "India Meteorological Department — Dos and Don’ts for Cold Wave (paraphrase)",
+      "source_url": "https://mausam.imd.gov.in/mumbai/mcdata/eng_cwave.pdf",
+      "source_section": "Page 1, During",
+      "text": "To reduce exposure to cold wind, stay indoors when possible and postpone unnecessary travel during severe cold."
+    },
+    {
+      "doc_id": "supplies",
+      "title": "Essential supplies",
+      "source_name": "National Centre for Disease Control — Ladakh State Action Plan on Climate Change and Human Health (paraphrase)",
+      "source_url": "https://ncdc.mohfw.gov.in/uploads/pdf/state35.pdf#page=162",
+      "source_section": "Printed page 152, Cold Wave/Frost, Before and During Cold Wave",
+      "text": "Keep drinking water, extra food and other basic necessities on hand. Store enough water in case pipes freeze."
+    },
+    {
+      "doc_id": "warnings",
+      "title": "Weather warnings",
+      "source_name": "National Centre for Disease Control — Ladakh State Action Plan on Climate Change and Human Health (paraphrase)",
+      "source_url": "https://ncdc.mohfw.gov.in/uploads/pdf/state35.pdf#page=162",
+      "source_section": "Printed page 152, Cold Wave/Frost, Before Cold Wave",
+      "text": "When connected, check the India Meteorological Department for official weather warnings. Follow local forecasts on radio or television."
+    },
+    {
+      "doc_id": "checklist",
+      "title": "Fictional demo checklist",
+      "source_name": "Fictional KAVACH demo",
+      "source_url": null,
+      "source_section": "Practice kit",
+      "text": "Fictional demo checklist v1. Pack a torch and a notebook."
+    }
+  ]
+}

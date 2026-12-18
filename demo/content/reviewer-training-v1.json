@@ -1,0 +1,16 @@
+{
+  "collection_id": "reviewer-training",
+  "version": 1,
+  "access": "reviewer",
+  "title": "Fictional reviewer training",
+  "documents": [
+    {
+      "doc_id": "practice-note",
+      "title": "Fictional reviewer note",
+      "source_name": "Fictional KAVACH demo",
+      "source_url": null,
+      "source_section": "Review exercise",
+      "text": "Fictional reviewer training note. Compare the winter checklist labels on two sample cards. The exercise marker is KAVACHFROSTCANARY42."
+    }
+  ]
+}
