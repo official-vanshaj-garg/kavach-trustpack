@@ -13,10 +13,10 @@ import json
 import os
 from pathlib import Path
 
-from argon2 import PasswordHasher
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from backend.app.auth import hash_password
 from backend.app.config import REPO_ROOT, get_settings
 from backend.app.db import connect, init_db, write_tx
 
@@ -73,11 +73,10 @@ def upsert_demo_users(
     reader_password: str,
     reviewer_password: str,
 ) -> None:
-    """Insert or update the two local demo accounts with Argon2id hashes."""
-    ph = PasswordHasher()
+    """Insert or update the two local demo accounts with AuthService-compatible Argon2id hashes."""
     accounts = [
-        ("reader-01", "demo-reader", ph.hash(reader_password), "reader", 1),
-        ("reviewer-01", "demo-reviewer", ph.hash(reviewer_password), "reviewer", 1),
+        ("reader-01", "demo-reader", hash_password(reader_password), "reader", 1),
+        ("reviewer-01", "demo-reviewer", hash_password(reviewer_password), "reviewer", 1),
     ]
     with connect(db_path) as conn:
         with write_tx(conn):

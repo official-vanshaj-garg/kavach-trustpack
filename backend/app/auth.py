@@ -1,282 +1,372 @@
-"""Local authentication, session lifecycle, CSRF, and Host/Origin checks (Developer B)."""
+"""Standalone local identity service. Authorization remains with Cedar.
+
+Use one long-lived AuthService in the single backend process. At startup and
+on process-key rotation, invalidate_all_sessions() must succeed before serving.
+The database layer supplies fresh connections and configures WAL where supported.
+"""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import sqlite3
 import threading
 import time
-from collections import defaultdict, deque
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from argon2 import PasswordHasher, extract_parameters
+from argon2.exceptions import HashingError, InvalidHashError, VerificationError
+from argon2.profiles import RFC_9106_LOW_MEMORY
 
-from backend.app.db import delete_expired_sessions, utc_now_iso, write_tx
+from .config import Settings
 
-SESSION_COOKIE_NAME = "kavach_session"
-ALLOWED_HOST = "127.0.0.1:8000"
-ALLOWED_ORIGIN = "http://127.0.0.1:8000"
-
-_PH = PasswordHasher()
-_DUMMY_HASH = _PH.hash("kavach-dummy-constant-time-placeholder")
-_SECRET_LOCK = threading.Lock()
-_PROCESS_SECRET = secrets.token_bytes(32)
-
-
-def get_process_secret() -> bytes:
-    with _SECRET_LOCK:
-        return _PROCESS_SECRET
-
-
-def rotate_process_secret() -> bytes:
-    """Rotate the in-memory CSRF HMAC key (must be paired with session invalidation)."""
-    global _PROCESS_SECRET
-    with _SECRET_LOCK:
-        _PROCESS_SECRET = secrets.token_bytes(32)
-        return _PROCESS_SECRET
+_HASHER = PasswordHasher.from_parameters(RFC_9106_LOW_MEMORY)
+_PROCESS_KEY = secrets.token_bytes(32)
+# Unpadded base64url of 32 bytes, including the two zero padding bits.
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_UTC_TEXT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", re.ASCII)
+_USERNAME_BYTES = 256
+_PASSWORD_BYTES = 1024
 
 
 class AuthError(Exception):
-    """Fail-closed authentication, rate-limit, or request-protection error."""
+    """Safe service errors. Map codes at the HTTP boundary."""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
+    code = "INTERNAL_ERROR"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
 
 
-@dataclass(frozen=True)
+class InvalidCredentials(AuthError):
+    code = "INVALID_CREDENTIALS"
+
+
+class InvalidSession(AuthError):
+    code = "AUTH_REQUIRED"
+
+
+class InvalidCSRF(AuthError):
+    code = "REQUEST_REJECTED"
+
+
+class RateLimited(AuthError):
+    code = "RATE_LIMITED"
+
+
+class StorageError(AuthError):
+    code = "STORAGE_ERROR"
+
+
+@dataclass(frozen=True, slots=True)
 class AuthenticatedUser:
     id: str
     role: Literal["reader", "reviewer"]
-    token_hash: str
-    csrf_hash: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    user: AuthenticatedUser
+    csrf_token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class LoginResult:
-    user_id: str
-    role: Literal["reader", "reviewer"]
-    session_token: str
-    csrf_token: str
+    """Only info belongs in the response body. Set the cookie separately."""
+
+    info: SessionInfo
+    session_token: str = field(repr=False)
+    expires_at: datetime
 
 
-class LoginRateLimiter:
-    """Per-account failed login limiter (default: 5 failures per 60 seconds)."""
+def _bounded(value: str, limit: int) -> bool:
+    if type(value) is not str or not 0 < len(value) <= limit:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
 
-    def __init__(self, *, max_attempts: int = 5, window_seconds: float = 60.0) -> None:
-        self._max_attempts = max_attempts
-        self._window = window_seconds
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
+
+def hash_password(password: str) -> str:
+    """Hash the exact password for local account provisioning."""
+    if not _bounded(password, _PASSWORD_BYTES):
+        raise InvalidCredentials()
+    try:
+        return _HASHER.hash(password)
+    except HashingError:
+        raise AuthError() from None
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Accept only the local Argon2id profile, bounding work even on corrupt data."""
+    if not _bounded(password, _PASSWORD_BYTES) or not _bounded(password_hash, 256):
+        return False
+    try:
+        if "\0" in password_hash or extract_parameters(password_hash) != RFC_9106_LOW_MEMORY:
+            return False
+        return _HASHER.verify(password_hash, password)
+    except (InvalidHashError, VerificationError):
+        return False
+
+
+@dataclass
+class _Attempts:
+    failures: list[float] = field(default_factory=list)
+    pending: int = 0
+
+
+class _Throttle:
+    """Rolling failure window. Reserve before verification, including unknown names."""
+
+    _CAPACITY = 1024
+    _LIMIT = 5
+
+    def __init__(self, monotonic: Callable[[], float]) -> None:
+        self._clock = monotonic
         self._lock = threading.Lock()
+        self._accounts: dict[str, _Attempts] = {}
+        self._pending = 0
 
-    def _prune(self, dq: deque[float], now_mono: float) -> None:
-        cutoff = now_mono - self._window
-        while dq and dq[0] <= cutoff:
-            dq.popleft()
-
-    def is_limited(self, username: str, *, now_mono: float | None = None) -> bool:
-        t = now_mono if now_mono is not None else time.monotonic()
+    @contextmanager
+    def attempt(self, username: str) -> Iterator[None]:
         with self._lock:
-            dq = self._failures[username]
-            self._prune(dq, t)
-            return len(dq) >= self._max_attempts
+            cutoff = self._clock() - 60
+            for name, state in list(self._accounts.items()):
+                state.failures = [t for t in state.failures if t > cutoff]
+                if not state.failures and not state.pending:
+                    del self._accounts[name]
+            # Bound simultaneous Argon2 memory use even across distinct names.
+            if self._pending >= self._LIMIT:
+                raise RateLimited()
+            if username not in self._accounts and len(self._accounts) >= self._CAPACITY:
+                raise RateLimited()
+            state = self._accounts.setdefault(username, _Attempts())
+            if len(state.failures) + state.pending >= self._LIMIT:
+                raise RateLimited()
+            state.pending += 1
+            self._pending += 1
 
-    def record_failure(self, username: str, *, now_mono: float | None = None) -> None:
-        t = now_mono if now_mono is not None else time.monotonic()
-        with self._lock:
-            dq = self._failures[username]
-            self._prune(dq, t)
-            dq.append(t)
+        try:
+            yield
+        except InvalidCredentials:
+            with self._lock:
+                state.failures.append(self._clock())
+            raise
+        else:
+            with self._lock:
+                state.failures.clear()
+        finally:
+            with self._lock:
+                state.pending -= 1
+                self._pending -= 1
 
-    def clear(self, username: str) -> None:
-        with self._lock:
-            self._failures.pop(username, None)
+
+def _valid_token(token: str) -> bool:
+    return type(token) is str and _TOKEN.fullmatch(token) is not None
 
 
-def hash_token(token: str) -> str:
+def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-def derive_csrf_token(session_token: str, *, secret: bytes | None = None) -> str:
-    key = secret if secret is not None else get_process_secret()
-    mac = hmac.new(key, session_token.encode("ascii"), hashlib.sha256).digest()
+def _csrf(token: str) -> str:
+    # P4 uses a dedicated process-only key and the exact ASCII cookie value.
+    mac = hmac.digest(_PROCESS_KEY, token.encode("ascii"), "sha256")
     return base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
 
 
-def _parse_utc(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+def _active(expiry: str, now: datetime) -> bool:
+    if type(expiry) is not str or not _UTC_TEXT.fullmatch(expiry):
+        return False
+    try:
+        return now < datetime.fromisoformat(expiry)
+    except ValueError:
+        return False
 
 
-def check_request_origin(
-    *,
-    method: str,
-    host: str | None,
-    origin: str | None,
-    allowed_host: str = ALLOWED_HOST,
-    allowed_origin: str = ALLOWED_ORIGIN,
-) -> None:
-    """Enforce exact Host on all requests and exact Origin on mutations (and GET if present)."""
-    if host != allowed_host:
-        raise AuthError(403, "REQUEST_REJECTED", "Invalid Host header.")
-    if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
-        if origin != allowed_origin:
-            raise AuthError(403, "REQUEST_REJECTED", "Invalid Origin header.")
-    elif origin is not None and origin != allowed_origin:
-        raise AuthError(403, "REQUEST_REJECTED", "Invalid Origin header.")
+def _identity(user_id: str, role: str, enabled: int) -> AuthenticatedUser | None:
+    if type(user_id) is not str or not user_id or role not in ("reader", "reviewer"):
+        return None
+    if type(enabled) is not int or enabled != 1:
+        return None
+    return AuthenticatedUser(user_id, role)
 
 
-def authenticate_and_create_session(
-    conn: sqlite3.Connection,
-    *,
-    username: str,
-    password: str,
-    session_minutes: int,
-    rate_limiter: LoginRateLimiter,
-    now: datetime | None = None,
-    now_mono: float | None = None,
-) -> LoginResult:
-    """Verify credentials with Argon2id, rotate session, and derive CSRF token."""
-    if not username or not password:
-        raise AuthError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
-
-    if rate_limiter.is_limited(username, now_mono=now_mono):
-        raise AuthError(429, "RATE_LIMITED", "Too many failed login attempts. Try again later.")
-
+def _account(conn: sqlite3.Connection, username: str) -> tuple | None:
+    # Match the throttle's exact, case-sensitive username key.
     row = conn.execute(
-        "SELECT id, password_hash, role, enabled FROM users WHERE username = ?;",
+        "SELECT id, role, enabled, password_hash FROM users WHERE username = ? COLLATE BINARY",
         (username,),
     ).fetchone()
+    return tuple(row) if row is not None else None
 
-    if row is None:
-        try:
-            _PH.verify(_DUMMY_HASH, password)
-        except VerifyMismatchError:
-            pass
-        rate_limiter.record_failure(username, now_mono=now_mono)
-        raise AuthError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
 
-    user_id, password_hash, role, enabled = row
-    try:
-        _PH.verify(password_hash, password)
-    except (VerifyMismatchError, InvalidHashError):
-        rate_limiter.record_failure(username, now_mono=now_mono)
-        raise AuthError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
+def _delete_session(conn: sqlite3.Connection, token: str) -> bool:
+    key = (_digest(token),)
+    count = conn.execute("DELETE FROM sessions WHERE token_hash = ?", key).rowcount
+    if conn.execute("SELECT 1 FROM sessions WHERE token_hash = ?", key).fetchone():
+        raise StorageError()
+    return count == 1
 
-    if enabled != 1 or role not in ("reader", "reviewer"):
-        rate_limiter.record_failure(username, now_mono=now_mono)
-        raise AuthError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
 
-    rate_limiter.clear(username)
-    current_now = now if now is not None else datetime.now(timezone.utc)
-    now_iso = utc_now_iso(current_now)
-    expires_iso = utc_now_iso(current_now + timedelta(minutes=session_minutes))
+def _cleanup(conn: sqlite3.Connection, now: datetime) -> int:
+    rows = conn.execute("SELECT token_hash, expires_at FROM sessions")
+    expired = [(key,) for key, expiry in rows if not _active(expiry, now)]
+    count = conn.executemany("DELETE FROM sessions WHERE token_hash = ?", expired).rowcount
+    if count != len(expired):
+        raise StorageError()
+    return count
 
-    session_token = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
-    token_digest = hash_token(session_token)
-    csrf_token = derive_csrf_token(session_token)
-    csrf_digest = hash_token(csrf_token)
 
-    with write_tx(conn):
-        delete_expired_sessions(conn, now_iso)
-        conn.execute("DELETE FROM sessions WHERE user_id = ?;", (user_id,))
-        conn.execute(
-            """
-            INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash)
-            VALUES (?, ?, ?, ?);
-            """,
-            (token_digest, user_id, expires_iso, csrf_digest),
+def _issue(
+    conn: sqlite3.Connection, user: AuthenticatedUser, expires: datetime, previous: str | None
+) -> LoginResult:
+    # Insert first so a collision cannot replace even the old session.
+    expiry = expires.isoformat().replace("+00:00", "Z")
+    for _ in range(3):
+        token = secrets.token_urlsafe(32)
+        if token == previous:
+            continue
+        csrf = _csrf(token)
+        inserted = conn.execute(
+            "INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(token_hash) DO NOTHING",
+            (_digest(token), user.id, expiry, _digest(csrf)),
         )
-
-    return LoginResult(
-        user_id=user_id,
-        role=role,
-        session_token=session_token,
-        csrf_token=csrf_token,
-    )
+        if inserted.rowcount == 1:
+            return LoginResult(SessionInfo(user, csrf), token, expires)
+    raise AuthError()
 
 
-def validate_session(
-    conn: sqlite3.Connection,
-    session_token: str | None,
-    *,
-    now: datetime | None = None,
-) -> AuthenticatedUser:
-    """Resolve an active, unexpired session and enabled user from the DB."""
-    if not session_token:
-        raise AuthError(401, "AUTH_REQUIRED", "Authentication required.")
-    try:
-        token_digest = hash_token(session_token)
-    except UnicodeEncodeError as exc:
-        raise AuthError(401, "AUTH_REQUIRED", "Authentication required.") from exc
-
-    row = conn.execute(
-        """
-        SELECT u.id, u.role, s.expires_at, s.csrf_hash, u.enabled
-        FROM sessions AS s
-        JOIN users AS u ON u.id = s.user_id
-        WHERE s.token_hash = ?;
-        """,
-        (token_digest,),
-    ).fetchone()
-
-    if row is None:
-        raise AuthError(401, "AUTH_REQUIRED", "Authentication required.")
-
-    user_id, role, expires_at, csrf_hash, enabled = row
-    current_now = now if now is not None else datetime.now(timezone.utc)
-    if enabled != 1 or role not in ("reader", "reviewer") or current_now >= _parse_utc(expires_at):
-        raise AuthError(401, "AUTH_REQUIRED", "Authentication required.")
-
-    return AuthenticatedUser(
-        id=user_id,
-        role=role,
-        token_hash=token_digest,
-        csrf_hash=csrf_hash,
-    )
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
-def get_me_csrf(
-    conn: sqlite3.Connection,
-    session_token: str | None,
-    *,
-    now: datetime | None = None,
-) -> tuple[AuthenticatedUser, str]:
-    """Validate session and deterministically regenerate its CSRF token."""
-    user = validate_session(conn, session_token, now=now)
-    assert session_token is not None
-    csrf_token = derive_csrf_token(session_token)
-    if not hmac.compare_digest(hash_token(csrf_token), user.csrf_hash):
-        raise AuthError(401, "AUTH_REQUIRED", "Authentication required.")
-    return user, csrf_token
+class AuthService:
+    def __init__(
+        self,
+        connect: Callable[[], sqlite3.Connection],
+        settings: Settings,
+        *,
+        clock: Callable[[], datetime] = _utc_now,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._connect = connect
+        self._duration = timedelta(minutes=settings.session_minutes)
+        self._clock = clock
+        self._throttle = _Throttle(monotonic)
+        self._dummy_hash = hash_password(secrets.token_urlsafe(32))
 
+    def _now(self) -> datetime:
+        now = self._clock()
+        if now.utcoffset() is None:
+            raise AuthError()
+        return now.astimezone(UTC)
 
-def verify_csrf_header(user: AuthenticatedUser, csrf_header: str | None) -> None:
-    """Verify X-CSRF-Token against the session's stored csrf_hash in constant time."""
-    if not csrf_header:
-        raise AuthError(403, "REQUEST_REJECTED", "Missing CSRF token.")
-    try:
-        presented_digest = hash_token(csrf_header)
-    except UnicodeEncodeError as exc:
-        raise AuthError(403, "REQUEST_REJECTED", "Invalid CSRF token.") from exc
-    if not hmac.compare_digest(presented_digest, user.csrf_hash):
-        raise AuthError(403, "REQUEST_REJECTED", "Invalid CSRF token.")
+    @contextmanager
+    def _connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA foreign_keys = ON")
+                foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()
+                if conn.in_transaction or not foreign_keys or foreign_keys[0] != 1:
+                    raise StorageError()
+                if write:
+                    conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    if write:
+                        conn.execute("COMMIT")
+                finally:
+                    if write and conn.in_transaction:
+                        conn.execute("ROLLBACK")
+        except (sqlite3.Error, OSError):
+            raise StorageError() from None
 
+    def login(
+        self, username: str, password: str, *, previous_token: str | None = None
+    ) -> LoginResult:
+        """Authenticate and rotate only the supplied prior cookie in one transaction."""
+        if not _bounded(username, _USERNAME_BYTES) or not _bounded(password, _PASSWORD_BYTES):
+            raise InvalidCredentials()
+        with self._throttle.attempt(username):
+            with self._connection() as conn:
+                account = _account(conn, username)
+            # No connection or write lock held during Argon2.
+            verified = verify_password(password, account[3] if account else self._dummy_hash)
+            if not verified or account is None:
+                raise InvalidCredentials()
+            user = _identity(*account[:3])
+            if user is None:
+                raise InvalidCredentials()
 
-def logout_session(conn: sqlite3.Connection, session_token: str | None) -> None:
-    """Invalidate the presented session token if valid ASCII."""
-    if not session_token:
-        return
-    try:
-        token_digest = hash_token(session_token)
-    except UnicodeEncodeError:
-        return
-    with write_tx(conn):
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?;", (token_digest,))
+            with self._connection(write=True) as conn:
+                if _account(conn, username) != account:
+                    raise InvalidCredentials()
+                now = self._now()
+                result = _issue(conn, user, now + self._duration, previous_token)
+                if previous_token is not None and _valid_token(previous_token):
+                    _delete_session(conn, previous_token)
+                _cleanup(conn, now)
+            return result
+
+    def resolve(self, token: str) -> SessionInfo:
+        """Resolve current account state and regenerate the session's CSRF token."""
+        if not _valid_token(token):
+            raise InvalidSession()
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT u.id, u.role, u.enabled, s.expires_at, s.csrf_hash "
+                "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+                (_digest(token),),
+            ).fetchone()
+        if row is None:
+            raise InvalidSession()
+        user_id, role, enabled, expiry, stored = row
+        user = _identity(user_id, role, enabled)
+        if user is None or not _active(expiry, self._now()):
+            raise InvalidSession()
+        csrf = _csrf(token)
+        if type(stored) is not str or not _DIGEST.fullmatch(stored):
+            raise InvalidSession()
+        if not hmac.compare_digest(_digest(csrf), stored):
+            raise InvalidSession()
+        return SessionInfo(user, csrf)
+
+    def validate_csrf(self, token: str, csrf_token: str) -> AuthenticatedUser:
+        info = self.resolve(token)
+        if not _valid_token(csrf_token) or not hmac.compare_digest(
+            _digest(csrf_token), _digest(info.csrf_token)
+        ):
+            raise InvalidCSRF()
+        return info.user
+
+    def revoke(self, token: str) -> bool:
+        """Return False for a well-formed token already absent from storage."""
+        if not _valid_token(token):
+            raise InvalidSession()
+        with self._connection(write=True) as conn:
+            return _delete_session(conn, token)
+
+    def cleanup_expired(self) -> int:
+        """Remove expired or malformed expiry records independently of access checks."""
+        with self._connection(write=True) as conn:
+            return _cleanup(conn, self._now())
+
+    def invalidate_all_sessions(self) -> int:
+        """Mandatory startup barrier for P4. Propagate failures to block readiness."""
+        with self._connection(write=True) as conn:
+            count = conn.execute("DELETE FROM sessions").rowcount
+            if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
+                raise StorageError()
+            return count

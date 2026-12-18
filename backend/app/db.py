@@ -8,7 +8,7 @@ only receives short-lived read snapshots.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -127,6 +127,11 @@ def connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         except sqlite3.DatabaseError:
             pass
     return conn
+
+
+def connection_factory(db_path: Path, *, readonly: bool = False) -> Callable[[], sqlite3.Connection]:
+    """Return a zero-arg connection factory compatible with AuthService."""
+    return lambda: connect(db_path, readonly=readonly)
 
 
 @contextmanager
