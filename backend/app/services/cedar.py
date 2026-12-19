@@ -8,6 +8,10 @@ role-check fallback.
 Output grammar verified against cedar-policy-cli 4.16.0 with ``-v -f plain``:
 ALLOW exits 0, DENY exits 2, and evaluation errors appear as extra
 ``error while evaluating policy`` lines even alongside ALLOW.
+
+Residual limitation: output is captured to private temporary files and the size
+cap is enforced after the process exits, so a misbehaving engine could use disk
+space before rejection. The engine is a trusted, pinned local binary.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -36,6 +42,13 @@ _DECISION = re.compile(
     r"(?P<policies>(?:  [A-Za-z0-9_-]+\n)+)\n)"
 )
 _EXIT_FOR = {"ALLOW": 0, "DENY": 2}
+# Exact `validate --deny-warnings --error-format plain` success output of 4.16.0.
+_VALIDATION_OK = (
+    b"policy set validation passed\n"
+    b"    Diagnostic severity: advice\n"
+    b"    Caused by: no errors or warnings\n"
+    b"\n"
+)
 
 
 class CedarError(Exception):
@@ -134,7 +147,19 @@ def parse_authorize_output(returncode: int, stdout: bytes, stderr: bytes) -> Dec
     if returncode != _EXIT_FOR[decision]:
         raise CedarError("engine exit status does not match decision")
     policies = tuple(line.strip() for line in (match["policies"] or "").splitlines())
+    if decision == "ALLOW" and not policies:
+        raise CedarError("allow decision without determining policies")
     return Decision(allowed=decision == "ALLOW", policy_ids=policies)
+
+
+@contextmanager
+def _private_workdir() -> Iterator[str]:
+    """Per-call temp directory; creation, use and cleanup failures all fail closed."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="kavach-cedar-") as workdir:
+            yield workdir
+    except OSError as exc:
+        raise CedarError("engine workspace unavailable") from exc
 
 
 class CedarAuthorizer:
@@ -155,7 +180,8 @@ class CedarAuthorizer:
         return cls(settings.cedar_bin, settings.policy_path, settings.schema_path)
 
     def _executable(self) -> str:
-        path = self._cedar_bin if os.sep in self._cedar_bin else shutil.which(self._cedar_bin)
+        is_path = os.sep in self._cedar_bin or bool(os.altsep and os.altsep in self._cedar_bin)
+        path = self._cedar_bin if is_path else shutil.which(self._cedar_bin)
         if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
             raise CedarError("cedar executable unavailable")
         return path
@@ -186,13 +212,13 @@ class CedarAuthorizer:
 
     def validate(self) -> None:
         """Strictly validate policies against the schema; required before readiness."""
-        with tempfile.TemporaryDirectory(prefix="kavach-cedar-") as workdir:
+        with _private_workdir() as workdir:
             code, stdout, stderr = self._run(
                 ["validate", "--schema", str(self._schema_path), "--policies", str(self._policy_path),
                  "--deny-warnings", "--error-format", "plain"],
                 workdir,
             )
-        if code != 0 or stderr or not stdout.startswith(b"policy set validation passed\n"):
+        if code != 0 or stderr or stdout != _VALIDATION_OK:
             raise CedarError("policy validation failed")
 
     def authorize(
@@ -205,13 +231,16 @@ class CedarAuthorizer:
             "resource": _uid("Pack" if isinstance(resource, CedarPack) else "Workspace", resource.id),
             "context": {},
         }
-        with tempfile.TemporaryDirectory(prefix="kavach-cedar-") as workdir:
+        with _private_workdir() as workdir:
             entities_path = os.path.join(workdir, "entities.json")
             request_path = os.path.join(workdir, "request.json")
-            with open(entities_path, "w", encoding="utf-8") as f:
-                json.dump(_entities(principal, resource), f)
-            with open(request_path, "w", encoding="utf-8") as f:
-                json.dump(request, f)
+            try:
+                with open(entities_path, "w", encoding="utf-8") as f:
+                    json.dump(_entities(principal, resource), f)
+                with open(request_path, "w", encoding="utf-8") as f:
+                    json.dump(request, f)
+            except OSError as exc:
+                raise CedarError("engine request could not be written") from exc
             code, stdout, stderr = self._run(
                 ["authorize", "--schema", str(self._schema_path), "--policies", str(self._policy_path),
                  "--entities", entities_path, "--request-json", request_path,
