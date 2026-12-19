@@ -5,6 +5,10 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from backend.app.db import format_policy_ids
+
+__all__ = ["AuditEvent", "AuditPage", "format_policy_ids", "list_audit_events"]
+
 
 @dataclass(frozen=True)
 class AuditEvent:

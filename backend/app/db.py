@@ -8,7 +8,8 @@ only receives short-lived read snapshots.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator
+import unicodedata
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,6 +121,10 @@ def connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(db_path, isolation_level=None, timeout=5.0)
 
     conn.execute("PRAGMA foreign_keys = ON;")
+    fk_row = conn.execute("PRAGMA foreign_keys;").fetchone()
+    if not fk_row or fk_row[0] != 1:
+        conn.close()
+        raise sqlite3.DatabaseError("SQLite foreign_keys pragma could not be enabled")
     conn.execute("PRAGMA busy_timeout = 5000;")
     if not readonly:
         try:
@@ -141,7 +146,8 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
     except Exception:
-        conn.execute("ROLLBACK;")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
         raise
     else:
         conn.execute("COMMIT;")
@@ -154,7 +160,8 @@ def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
     finally:
-        conn.execute("ROLLBACK;")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
 
 
 def init_db(db_path: Path, *, invalidate_sessions: bool = True) -> None:
@@ -189,10 +196,38 @@ def rebuild_fts_from_active(conn: sqlite3.Connection) -> int:
                        AND p.version = col.highest_version
         JOIN documents AS d ON d.pack_id = p.id
         JOIN chunks AS c ON c.document_id = d.id
+        WHERE NOT EXISTS (
+            SELECT 1 FROM packs AS newer
+            WHERE newer.publisher_id = col.publisher_id
+              AND newer.collection_id = col.collection_id
+              AND newer.version > col.highest_version
+        )
         ORDER BY c.id;
         """
     )
     return cur.rowcount
+
+
+def _sanitize_audit_text(value: str, max_len: int) -> str:
+    cleaned = "".join(ch for ch in value if unicodedata.category(ch) != "Cc")
+    return cleaned[:max_len]
+
+
+def format_policy_ids(policy_ids: Sequence[str] | str | None) -> str | None:
+    """Format Cedar policy IDs into a deterministic, bounded audit string."""
+    if policy_ids is None:
+        return None
+    if isinstance(policy_ids, str):
+        cleaned = _sanitize_audit_text(policy_ids.strip(), 128)
+        return cleaned or None
+    unique: list[str] = []
+    for pid in policy_ids:
+        cleaned = _sanitize_audit_text(str(pid).strip(), 64)
+        if cleaned and cleaned not in unique:
+            unique.append(cleaned)
+    if not unique:
+        return None
+    return ",".join(unique)[:128]
 
 
 def record_audit_event(
@@ -204,11 +239,12 @@ def record_audit_event(
     outcome: str,
     reason_code: str,
     pack_ref: str | None,
-    policy_id: str | None,
+    policy_id: Sequence[str] | str | None,
     request_id: str,
     safe_detail: str,
 ) -> int:
     """Insert one non-sensitive audit row inside an active write transaction."""
+    formatted_policy = format_policy_ids(policy_id)
     cur = conn.execute(
         """
         INSERT INTO audit_events(
@@ -224,9 +260,9 @@ def record_audit_event(
             outcome,
             reason_code,
             pack_ref,
-            policy_id,
+            formatted_policy,
             request_id,
-            safe_detail[:200],
+            _sanitize_audit_text(safe_detail, 200),
         ),
     )
     assert cur.lastrowid is not None

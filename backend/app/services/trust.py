@@ -8,10 +8,12 @@ import json
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -160,8 +162,11 @@ class TrustPackDocument(_StrictModel):
         if v is None:
             return None
         _validate_plain_str(v, allow_tab_lf=False)
-        if len(v) > 500 or not v.startswith("https://") or len(v) <= 8 or any(c.isspace() for c in v):
+        if len(v) > 500 or any(c.isspace() for c in v):
             raise ValueError("source_url must be null or a valid HTTPS URL <= 500 chars")
+        parts = urlsplit(v)
+        if parts.scheme != "https" or not parts.netloc or not parts.hostname or parts.username or parts.password:
+            raise ValueError("source_url must be a valid HTTPS URL without credentials")
         return v
 
     @field_validator("sha256")
@@ -275,6 +280,7 @@ class VerifiedPackRecord:
     access: Literal["public", "reviewer"]
     issued_at: str
     expires_at: str
+    payload_digest: str
     active: bool
     valid: bool
     documents: list[VerifiedDoc]
@@ -367,6 +373,8 @@ def verify_and_import_pack(
     *,
     user_id: str,
     request_id: str,
+    policy_id: Sequence[str] | str | None = None,
+    revalidate_before_activate: Callable[[], None] | None = None,
     now: datetime | None = None,
 ) -> ImportOutcome:
     """Verify a TrustPack fail-closed and atomically activate it in SQLite."""
@@ -381,7 +389,7 @@ def verify_and_import_pack(
     except TrustVerificationError as exc:
         _record_rejection_best_effort(
             conn, now_iso=now_iso, user_id=user_id, reason_code=exc.code,
-            pack_ref=None, request_id=request_id, safe_detail=exc.message,
+            pack_ref=None, policy_id=policy_id, request_id=request_id, safe_detail=exc.message,
         )
         raise
 
@@ -389,6 +397,8 @@ def verify_and_import_pack(
 
     try:
         with write_tx(conn):
+            if revalidate_before_activate is not None:
+                revalidate_before_activate()
             row = conn.execute(
                 """
                 SELECT col.current_pack_id, col.highest_version, p.payload_digest,
@@ -417,7 +427,7 @@ def verify_and_import_pack(
                         record_audit_event(
                             conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
                             outcome="accepted", reason_code="ALREADY_INSTALLED",
-                            pack_ref=pack_ref, policy_id=None, request_id=request_id,
+                            pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
                             safe_detail="Package version already installed.",
                         )
                         return ImportOutcome(
@@ -510,7 +520,7 @@ def verify_and_import_pack(
             record_audit_event(
                 conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
                 outcome="accepted", reason_code="ACCEPTED", pack_ref=pack_ref,
-                policy_id=None, request_id=request_id, safe_detail="Package verified and activated.",
+                policy_id=policy_id, request_id=request_id, safe_detail="Package verified and activated.",
             )
             checks["activation"] = "passed"
             return ImportOutcome(
@@ -527,14 +537,15 @@ def verify_and_import_pack(
     except TrustVerificationError as exc:
         _record_rejection_best_effort(
             conn, now_iso=now_iso, user_id=user_id, reason_code=exc.code,
-            pack_ref=pack_ref, request_id=request_id, safe_detail=exc.message,
+            pack_ref=pack_ref, policy_id=policy_id, request_id=request_id, safe_detail=exc.message,
         )
         raise
     except sqlite3.DatabaseError as exc:
         checks["activation"] = "failed"
         _record_rejection_best_effort(
             conn, now_iso=now_iso, user_id=user_id, reason_code="STORAGE_ERROR",
-            pack_ref=pack_ref, request_id=request_id, safe_detail="Storage error during activation.",
+            pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
+            safe_detail="Storage error during activation.",
         )
         raise TrustVerificationError(503, "STORAGE_ERROR", "Storage error during package activation.", checks) from exc
 
@@ -546,6 +557,7 @@ def _record_rejection_best_effort(
     user_id: str,
     reason_code: str,
     pack_ref: str | None,
+    policy_id: Sequence[str] | str | None,
     request_id: str,
     safe_detail: str,
 ) -> None:
@@ -554,7 +566,7 @@ def _record_rejection_best_effort(
             record_audit_event(
                 conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
                 outcome="rejected", reason_code=reason_code, pack_ref=pack_ref,
-                policy_id=None, request_id=request_id, safe_detail=safe_detail,
+                policy_id=policy_id, request_id=request_id, safe_detail=safe_detail,
             )
     except sqlite3.DatabaseError:
         pass
@@ -572,7 +584,7 @@ def load_verified_current_packs(
         """
         SELECT p.id, p.publisher_id, p.collection_id, p.version, p.key_id,
                p.title, p.access, p.issued_at, p.expires_at, p.payload_digest,
-               p.envelope, col.highest_version
+               p.envelope, col.highest_version, col.publisher_id, col.collection_id
         FROM collections AS col
         JOIN packs AS p ON p.id = col.current_pack_id
         ORDER BY p.id;
@@ -584,13 +596,15 @@ def load_verified_current_packs(
         (
             pack_id, publisher_id, collection_id, version, key_id,
             title, access, issued_at, expires_at, payload_digest,
-            envelope_blob, highest_version,
+            envelope_blob, highest_version, col_pub, col_id,
         ) = row
 
         valid = True
         verified_docs: list[VerifiedDoc] = []
         active = (
-            version == highest_version
+            publisher_id == col_pub
+            and collection_id == col_id
+            and version == highest_version
             and not conn.execute(
                 "SELECT 1 FROM packs WHERE publisher_id = ? AND collection_id = ? AND version > ?;",
                 (publisher_id, collection_id, highest_version),
@@ -663,6 +677,7 @@ def load_verified_current_packs(
                 access=access,
                 issued_at=issued_at,
                 expires_at=expires_at,
+                payload_digest=payload_digest,
                 active=bool(active),
                 valid=valid,
                 documents=verified_docs if (active and valid) else [],

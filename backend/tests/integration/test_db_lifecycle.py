@@ -143,6 +143,7 @@ def test_t15_t18_version_lifecycle_and_retrieval_integration(tmp_path):
             assert len(verified_packs) == 1
             assert verified_packs[0].version == 2
             assert verified_packs[0].valid is True
+            assert len(verified_packs[0].payload_digest) == 64
             hits = retrieve(conn, "spare battery", verified_packs[0].documents)
             assert len(hits) == 1
             assert hits[0].version == 2
@@ -191,3 +192,38 @@ def test_t19_forced_db_failure_rolls_back_atomically(tmp_path, monkeypatch):
         with write_tx(conn):
             rebuilt = rebuild_fts_from_active(conn)
         assert rebuilt == 1
+
+
+def test_i6_revalidation_boundary_and_policy_id_audit(tmp_path):
+    db_path, priv, reg = _setup(tmp_path)
+    v1 = _pack(
+        priv, 1, "Original v1 text.",
+        issued_at="2026-12-18T11:00:00Z", expires_at="2027-01-01T00:00:00Z",
+    )
+    v2 = _pack(
+        priv, 2, "New v2 text.",
+        issued_at="2026-12-18T11:30:00Z", expires_at="2027-01-01T00:00:00Z",
+    )
+
+    with connect(db_path) as conn:
+        outcome = verify_and_import_pack(
+            conn, v1, reg, user_id="reviewer-01", request_id="r1",
+            policy_id=("workspace-reviewer",), now=NOW,
+        )
+        assert outcome.status_code == 201
+        policy_row = conn.execute(
+            "SELECT policy_id FROM audit_events ORDER BY id DESC LIMIT 1;"
+        ).fetchone()
+        assert policy_row[0] == "workspace-reviewer"
+
+        def _deny_on_recheck() -> None:
+            raise TrustVerificationError(403, "POLICY_DENIED", "Access denied.")
+
+        with pytest.raises(TrustVerificationError) as exc:
+            verify_and_import_pack(
+                conn, v2, reg, user_id="reviewer-01", request_id="r2",
+                policy_id=("workspace-reviewer",),
+                revalidate_before_activate=_deny_on_recheck, now=NOW,
+            )
+        assert exc.value.code == "POLICY_DENIED"
+        assert conn.execute("SELECT highest_version FROM collections;").fetchone()[0] == 1

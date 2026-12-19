@@ -9,7 +9,7 @@ import pytest
 from backend.app.auth import AuthService, InvalidSession
 from backend.app.config import Settings
 from backend.app.db import connect, connection_factory, init_db, record_audit_event, utc_now_iso, write_tx
-from backend.app.services.audit import list_audit_events
+from backend.app.services.audit import format_policy_ids, list_audit_events
 from scripts.init_demo import upsert_demo_users
 
 NOW = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
@@ -71,3 +71,10 @@ def test_audit_cursor_pagination(tmp_path):
             list_audit_events(conn, limit=101)
         with pytest.raises(ValueError):
             list_audit_events(conn, limit=10, before_id=0)
+
+
+def test_format_policy_ids_coordination():
+    assert format_policy_ids(None) is None
+    assert format_policy_ids(()) is None
+    assert format_policy_ids(("workspace-reviewer", "read-current", "workspace-reviewer")) == "workspace-reviewer,read-current"
+    assert format_policy_ids("  workspace-reviewer\n ") == "workspace-reviewer"
