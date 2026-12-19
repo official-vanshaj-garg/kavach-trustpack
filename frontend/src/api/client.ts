@@ -61,6 +61,12 @@ export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   notifyOn401?: boolean;
+  allowEmpty204?: boolean;
+  validateData?: (data: unknown) => boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -72,6 +78,8 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
     signal,
     timeoutMs = 15_000,
     notifyOn401 = true,
+    allowEmpty204 = false,
+    validateData,
   } = options;
 
   const requestEpoch = authEpoch;
@@ -103,79 +111,169 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
     controller.abort();
   }, timeoutMs);
 
+  const abortPromise = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener(
+      "abort",
+      () => {
+        if (userAborted) {
+          reject(new ApiError(0, "ABORTED", "Request cancelled in the browser."));
+        } else if (timedOut) {
+          reject(
+            new ApiError(
+              0,
+              "REQUEST_TIMEOUT",
+              "Request timed out waiting for the local backend.",
+            ),
+          );
+        } else {
+          reject(new ApiError(0, "ABORTED", "Request aborted."));
+        }
+      },
+      { once: true },
+    );
+  });
+
   let response: Response;
+  let parsedUnknown: unknown;
+  let invalidatedBy401 = false;
+
   try {
-    response = await fetch(`/api/v1${path}`, {
-      method,
-      credentials: "include",
-      headers,
-      body,
-      signal: controller.signal,
-    });
-  } catch {
-    if (userAborted) {
-      throw new ApiError(0, "ABORTED", "Request cancelled in the browser.");
-    }
-    if (timedOut) {
+    try {
+      response = await Promise.race([
+        fetch(`/api/v1${path}`, {
+          method,
+          credentials: "include",
+          headers,
+          body,
+          signal: controller.signal,
+        }),
+        abortPromise,
+      ]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      if (userAborted) {
+        throw new ApiError(0, "ABORTED", "Request cancelled in the browser.");
+      }
+      if (timedOut) {
+        throw new ApiError(
+          0,
+          "REQUEST_TIMEOUT",
+          "Request timed out waiting for the local backend.",
+        );
+      }
       throw new ApiError(
         0,
-        "REQUEST_TIMEOUT",
-        "Request timed out waiting for the local backend.",
+        "BACKEND_UNREACHABLE",
+        "Local backend at 127.0.0.1:8000 is unreachable.",
       );
     }
-    throw new ApiError(
-      0,
-      "BACKEND_UNREACHABLE",
-      "Local backend at 127.0.0.1:8000 is unreachable.",
-    );
+
+    if (requestEpoch !== authEpoch) {
+      throw new StaleSessionError();
+    }
+
+    // UI-R02: Invalidate current-epoch session on 401 regardless of body format.
+    if (response.status === 401 && notifyOn401 && unauthorizedHandler) {
+      invalidatedBy401 = true;
+      bumpAuthEpoch();
+      unauthorizedHandler();
+    }
+
+    if (response.status === 204) {
+      if (!allowEmpty204) {
+        throw new ApiError(
+          204,
+          "INVALID_RESPONSE",
+          "Unexpected empty response from backend.",
+        );
+      }
+      return undefined as T;
+    }
+
+    try {
+      parsedUnknown = await Promise.race([response.json(), abortPromise]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      if (userAborted) {
+        throw new ApiError(0, "ABORTED", "Request cancelled in the browser.");
+      }
+      if (timedOut) {
+        throw new ApiError(
+          0,
+          "REQUEST_TIMEOUT",
+          "Request timed out waiting for the local backend.",
+        );
+      }
+      throw new ApiError(
+        response.status,
+        "INVALID_RESPONSE",
+        "Unexpected non-JSON response from backend.",
+      );
+    }
   } finally {
+    // UI-R01: Keep deadline & cancellation active through full body consumption.
     window.clearTimeout(timer);
     if (signal) {
       signal.removeEventListener("abort", onExternalAbort);
     }
   }
 
-  if (requestEpoch !== authEpoch) {
+  if (!invalidatedBy401 && requestEpoch !== authEpoch) {
     throw new StaleSessionError();
   }
 
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  let parsed: { request_id?: string; data?: T; error?: ApiErrorPayload } | null = null;
-  try {
-    parsed = (await response.json()) as {
-      request_id?: string;
-      data?: T;
-      error?: ApiErrorPayload;
-    };
-  } catch {
+  if (!isPlainObject(parsedUnknown) || typeof parsedUnknown.request_id !== "string") {
     throw new ApiError(
       response.status,
       "INVALID_RESPONSE",
-      "Unexpected non-JSON response from backend.",
+      "Malformed response envelope from backend.",
     );
   }
 
-  if (requestEpoch !== authEpoch) {
-    throw new StaleSessionError();
-  }
+  const requestId = parsedUnknown.request_id;
+  const errObj = parsedUnknown.error;
 
-  if (!response.ok || parsed?.error) {
-    const err = parsed?.error;
-    if (response.status === 401 && notifyOn401 && unauthorizedHandler) {
-      bumpAuthEpoch();
-      unauthorizedHandler();
+  if (!response.ok || errObj !== undefined) {
+    if (isPlainObject(errObj) && typeof errObj.code === "string" && typeof errObj.message === "string") {
+      throw new ApiError(
+        response.status,
+        errObj.code,
+        errObj.message,
+        requestId,
+        isPlainObject(errObj.checks)
+          ? (errObj.checks as ApiErrorPayload["checks"])
+          : undefined,
+      );
     }
     throw new ApiError(
       response.status,
-      err?.code ?? "HTTP_ERROR",
-      err?.message ?? `Request failed (${response.status}).`,
-      parsed?.request_id ?? null,
-      err?.checks,
+      "HTTP_ERROR",
+      `Request failed (${response.status}).`,
+      requestId,
     );
   }
 
-  return parsed?.data as T;
+  if (!("data" in parsedUnknown) || parsedUnknown.data === undefined) {
+    throw new ApiError(
+      response.status,
+      "INVALID_RESPONSE",
+      "Missing data payload in backend response.",
+      requestId,
+    );
+  }
+
+  if (validateData && !validateData(parsedUnknown.data)) {
+    throw new ApiError(
+      response.status,
+      "INVALID_RESPONSE",
+      "Backend response data did not match the expected contract.",
+      requestId,
+    );
+  }
+
+  return parsedUnknown.data as T;
 }

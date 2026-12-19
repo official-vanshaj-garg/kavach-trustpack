@@ -16,6 +16,8 @@ export function AuditPage() {
   const loadPage = useCallback(async (beforeId?: number, signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
+    setEvents([]);
+    setNextCursor(null);
     try {
       const data = await listAudit(50, beforeId, signal);
       setEvents(data.events);

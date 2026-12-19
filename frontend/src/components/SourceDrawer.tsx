@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { BookOpen, ExternalLink, X } from "lucide-react";
 import type { Evidence, SignedDocument } from "../types/api";
 
@@ -7,20 +8,74 @@ interface SourceDrawerProps {
   onClose: () => void;
 }
 
-function safeHttpsUrl(raw: string | null): string | null {
-  if (!raw) {
+export function safeHttpsUrl(raw: string | null): string | null {
+  if (!raw || !raw.startsWith("https://")) {
+    return null;
+  }
+  const authority = raw.slice("https://".length).split(/[/?#]/, 1)[0];
+  if (!authority || authority.includes("@")) {
     return null;
   }
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === "https:" ? parsed.toString() : null;
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) {
+      return null;
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
 }
 
 export function SourceDrawer({ evidence, packDocs, onClose }: SourceDrawerProps) {
-  if (!evidence && !packDocs) {
+  const isOpen = Boolean(evidence || packDocs);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === "Tab" && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      previousFocus?.focus();
+    };
+  }, [isOpen, onClose]);
+
+  if (!isOpen) {
     return null;
   }
 
@@ -33,7 +88,7 @@ export function SourceDrawer({ evidence, packDocs, onClose }: SourceDrawerProps)
       aria-modal="true"
       aria-label="Verified source details"
     >
-      <div className="drawer">
+      <div className="drawer" ref={drawerRef}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
           <h2 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
             <BookOpen size={20} aria-hidden="true" />
@@ -42,6 +97,7 @@ export function SourceDrawer({ evidence, packDocs, onClose }: SourceDrawerProps)
               : `Pack #${packDocs?.packId} (v${packDocs?.version})`}
           </h2>
           <button
+            ref={closeBtnRef}
             type="button"
             className="btn btn-secondary"
             onClick={onClose}

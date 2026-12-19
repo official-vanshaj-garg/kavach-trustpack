@@ -8,13 +8,14 @@
   --text: #101d2c;
   --muted: #4a6075;
   --cyan: #83b7d4;
-  --accepted: #178754;
+  --focus-ring: #0f5e8c;
+  --accepted: #116941;
   --accepted-bg: #eaf7f0;
   --accepted-border: #bce4cf;
-  --review: #ba750d;
+  --review: #8a5000;
   --review-bg: #fdf5e6;
   --review-border: #f2dcb3;
-  --rejected: #c23a3a;
+  --rejected: #ad2626;
   --rejected-bg: #fceeee;
   --rejected-border: #f3c4c4;
   --radius: 12px;

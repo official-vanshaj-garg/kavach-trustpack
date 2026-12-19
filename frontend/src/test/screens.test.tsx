@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bumpAuthEpoch, setCsrfToken } from "../api/client";
+import { safeHttpsUrl } from "../components/SourceDrawer";
 import { AskPage } from "../pages/AskPage";
 import { AuditPage } from "../pages/AuditPage";
 import { ImportPage } from "../pages/ImportPage";
@@ -304,5 +305,60 @@ describe("P0 screens and security UI guarantees", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Older events/i }));
     await screen.findByText(/POLICY_DENIED:/);
+    // UI-R03: stale audit events cleared on failure
+    expect(screen.queryByText("demo-publisher:winter-public:2")).not.toBeInTheDocument();
+  });
+
+  it("UI-R03/R06/R07: clears stale library hits on 503, rejects credentialed URLs, and supports Escape on SourceDrawer", async () => {
+    expect(safeHttpsUrl("https://user:pass@example.com/a")).toBeNull();
+    expect(safeHttpsUrl("https://@example.com/a")).toBeNull();
+    expect(safeHttpsUrl("https://example.com/a")).toBe("https://example.com/a");
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ request_id: "r-p", data: { packs: [] } }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          request_id: "r-s1",
+          data: {
+            hits: [
+              {
+                citation_id: "C1",
+                pack_id: 1,
+                version: 2,
+                doc_id: "d1",
+                title: "Stale Check Doc",
+                source_name: "Demo",
+                source_url: "https://example.com/doc",
+                source_section: "Sec",
+                excerpt: "Stale excerpt",
+                start_offset: 0,
+                end_offset: 13,
+              },
+            ],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ request_id: "r-s2", error: { code: "STORAGE_ERROR", message: "DB unavailable." } }, 503),
+      );
+
+    render(<LibraryPage />);
+    const searchInput = screen.getByLabelText(/Search verified passages/i);
+    fireEvent.change(searchInput, { target: { value: "stale" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText(/C1 · Stale Check Doc/);
+
+    // Open drawer and close with Escape (UI-R07)
+    fireEvent.click(screen.getByRole("button", { name: /Inspect source/i }));
+    await screen.findByRole("dialog", { name: /Verified source details/i });
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Next search fails with 503 -> stale excerpt is cleared (UI-R03)
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText(/STORAGE_ERROR:/);
+    expect(screen.queryByText("Stale excerpt")).not.toBeInTheDocument();
   });
 });

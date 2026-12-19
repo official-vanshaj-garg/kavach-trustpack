@@ -1,6 +1,15 @@
 import type { SearchData } from "../types/api";
 import { requestJson } from "./client";
 
+function isSearchData(v: unknown): boolean {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    !Array.isArray(v) &&
+    Array.isArray((v as Record<string, unknown>).hits)
+  );
+}
+
 export function searchEvidence(
   query: string,
   packId?: number,
@@ -15,5 +24,6 @@ export function searchEvidence(
     body: JSON.stringify(payload),
     requireCsrf: true,
     signal,
+    validateData: isSearchData,
   });
 }

@@ -49,6 +49,7 @@ export function AskPage({ health }: { health: HealthData | null }) {
     setPending(true);
     setError(null);
     setResult(null);
+    setDrawerEvidence(null);
     try {
       const packId = selectedPackId ? Number(selectedPackId) : undefined;
       const data = await askQuestion(question.trim(), packId, controller.signal);
@@ -109,7 +110,11 @@ export function AskPage({ health }: { health: HealthData | null }) {
               id="ask-pack-filter"
               className="select"
               value={selectedPackId}
-              onChange={(e) => setSelectedPackId(e.target.value)}
+              onChange={(e) => {
+                setSelectedPackId(e.target.value);
+                setResult(null);
+                setDrawerEvidence(null);
+              }}
               disabled={pending}
             >
               <option value="">All authorized current packages</option>

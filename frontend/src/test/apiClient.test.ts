@@ -130,4 +130,34 @@ describe("API client and security boundaries", () => {
     await expect(requestJson("/packs")).rejects.toMatchObject({ status: 401 });
     expect(onUnauth).toHaveBeenCalledTimes(1);
   });
+
+  it("UI-R01/R02/R05: enforces deadline during body read, invalidates on malformed 401, and validates envelope shape", async () => {
+    // UI-R01: slow body consumption triggers REQUEST_TIMEOUT
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    } as unknown as Response);
+    await expect(requestJson("/packs", { timeoutMs: 25 })).rejects.toMatchObject({
+      code: "REQUEST_TIMEOUT",
+    });
+
+    // UI-R02: malformed/HTML 401 still invalidates session
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    setCsrfToken("csrf-active");
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("<html>401 Unauthorized</html>", { status: 401 }),
+    );
+    await expect(requestJson("/packs")).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+    expect(getCsrfToken()).toBeNull();
+
+    // UI-R05: 200 {} and unexpected 204 reject as INVALID_RESPONSE
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({}))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(requestJson("/packs")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(requestJson("/packs")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
 });

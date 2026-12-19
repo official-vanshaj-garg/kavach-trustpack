@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { ApiError, StaleSessionError } from "../api/client";
 import { getPackDocuments, listPacks } from "../api/packs";
@@ -21,6 +21,8 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<{ code: string; message: string; requestId?: string | null } | null>(null);
+  const docAbortRef = useRef<AbortController | null>(null);
+  const docSeqRef = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -32,6 +34,7 @@ export function LibraryPage() {
         if (controller.signal.aborted || err instanceof StaleSessionError) {
           return;
         }
+        setPacks([]);
         setError(
           err instanceof ApiError
             ? { code: err.code, message: err.message, requestId: err.requestId }
@@ -43,7 +46,10 @@ export function LibraryPage() {
           setLoading(false);
         }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      docAbortRef.current?.abort();
+    };
   }, []);
 
   async function handleSearch(e: FormEvent) {
@@ -53,6 +59,9 @@ export function LibraryPage() {
     }
     setSearching(true);
     setError(null);
+    setHits(null);
+    setSelectedEvidence(null);
+    setPackDocs(null);
     try {
       const packId = selectedPackId ? Number(selectedPackId) : undefined;
       const res = await searchEvidence(query.trim(), packId);
@@ -60,6 +69,12 @@ export function LibraryPage() {
     } catch (err) {
       if (err instanceof StaleSessionError) {
         return;
+      }
+      setHits(null);
+      setSelectedEvidence(null);
+      setPackDocs(null);
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
+        setPacks((prev) => (selectedPackId ? prev.filter((p) => String(p.id) !== selectedPackId) : prev));
       }
       setError(
         err instanceof ApiError
@@ -74,18 +89,30 @@ export function LibraryPage() {
   function handleClearSearch() {
     setQuery("");
     setHits(null);
+    setSelectedEvidence(null);
     setError(null);
   }
 
   async function openPackDocs(packId: number) {
+    docAbortRef.current?.abort();
+    const controller = new AbortController();
+    docAbortRef.current = controller;
+    const seq = ++docSeqRef.current;
+
     setError(null);
+    setSelectedEvidence(null);
+    setPackDocs(null);
     try {
-      const res = await getPackDocuments(packId);
-      setPackDocs({ packId: res.pack_id, version: res.version, documents: res.documents });
-    } catch (err) {
-      if (err instanceof StaleSessionError) {
+      const res = await getPackDocuments(packId, controller.signal);
+      if (seq !== docSeqRef.current || controller.signal.aborted) {
         return;
       }
+      setPackDocs({ packId: res.pack_id, version: res.version, documents: res.documents });
+    } catch (err) {
+      if (seq !== docSeqRef.current || controller.signal.aborted || err instanceof StaleSessionError) {
+        return;
+      }
+      setPackDocs(null);
       setError(
         err instanceof ApiError
           ? { code: err.code, message: err.message, requestId: err.requestId }
@@ -127,7 +154,12 @@ export function LibraryPage() {
                 id="library-pack-filter"
                 className="select"
                 value={selectedPackId}
-                onChange={(e) => setSelectedPackId(e.target.value)}
+                onChange={(e) => {
+                  setSelectedPackId(e.target.value);
+                  setHits(null);
+                  setSelectedEvidence(null);
+                  setPackDocs(null);
+                }}
                 disabled={searching}
               >
                 <option value="">All authorized current packages</option>
