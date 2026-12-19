@@ -39,8 +39,8 @@ def list_audit_events(
     """Return audit events in descending ID order with exclusive cursor pagination."""
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer between 1 and 100")
-    if before_id is not None and (type(before_id) is not int or before_id <= 0):
-        raise ValueError("before_id must be a positive integer")
+    if before_id is not None and (type(before_id) is not int or not 1 <= before_id <= 9_223_372_036_854_775_807):
+        raise ValueError("before_id must be a positive 64-bit integer")
 
     if before_id is None:
         rows = conn.execute(

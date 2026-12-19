@@ -71,10 +71,18 @@ def test_audit_cursor_pagination(tmp_path):
             list_audit_events(conn, limit=101)
         with pytest.raises(ValueError):
             list_audit_events(conn, limit=10, before_id=0)
+        with pytest.raises(ValueError):
+            list_audit_events(conn, limit=10, before_id=2**63)
 
 
 def test_format_policy_ids_coordination():
     assert format_policy_ids(None) is None
     assert format_policy_ids(()) is None
-    assert format_policy_ids(("workspace-reviewer", "read-current", "workspace-reviewer")) == "workspace-reviewer,read-current"
-    assert format_policy_ids("  workspace-reviewer\n ") == "workspace-reviewer"
+    assert format_policy_ids(("z", "a", "z")) == "a,z"
+    assert format_policy_ids("  workspace-reviewer ") == "workspace-reviewer"
+    with pytest.raises(ValueError):
+        format_policy_ids(("bad,comma",))
+    with pytest.raises(ValueError):
+        format_policy_ids(("a" * 65,))
+    with pytest.raises(ValueError):
+        format_policy_ids(("a" * 64, "b" * 64, "c" * 64))

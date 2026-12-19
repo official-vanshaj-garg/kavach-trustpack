@@ -227,3 +227,130 @@ def test_i6_revalidation_boundary_and_policy_id_audit(tmp_path):
             )
         assert exc.value.code == "POLICY_DENIED"
         assert conn.execute("SELECT highest_version FROM collections;").fetchone()[0] == 1
+
+
+def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from backend.app.db import delete_expired_sessions
+
+    db_path, priv, reg = _setup(tmp_path)
+    reg_path = tmp_path / "registry.json"
+    reg_path.write_text(
+        json.dumps([
+            {
+                "publisher_id": "demo-publisher",
+                "key_id": "k1",
+                "public_key_b64": reg["k1"].public_key_b64,
+                "allowed_collections": ["winter-public"],
+                "allowed_access": ["public", "reviewer"],
+                "enabled": True,
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    v1 = _pack(priv, 1, "Original v1 text.", issued_at="2026-12-18T11:00:00Z", expires_at="2027-01-01T00:00:00Z")
+    v2 = _pack(priv, 2, "New v2 text.", issued_at="2026-12-18T11:30:00Z", expires_at="2027-01-01T00:00:00Z")
+
+    with closing(connect(db_path)) as conn:
+        # DB-R01: Deferred FK failure at COMMIT rolls back cleanly
+        with write_tx(conn):
+            conn.execute("PRAGMA defer_foreign_keys = ON;")
+        with pytest.raises(sqlite3.IntegrityError):
+            with write_tx(conn):
+                conn.execute("PRAGMA defer_foreign_keys = ON;")
+                conn.execute(
+                    "INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash) VALUES ('t', 'missing-user', '2027-01-01T00:00:00Z', 'c');"
+                )
+        assert conn.in_transaction is False
+
+        # DB-R08: Fractional-second expiry comparison preserves 12:00:00.500000Z at 12:00:00Z
+        with write_tx(conn):
+            conn.execute("INSERT INTO users(id, username, password_hash, role, enabled) VALUES ('u1', 'u1', 'h', 'reader', 1);")
+            conn.execute("INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash) VALUES ('t1', 'u1', '2026-12-18T12:00:00.500000Z', 'c1');")
+            deleted = delete_expired_sessions(conn, "2026-12-18T12:00:00Z")
+        assert deleted == 0
+
+        # Import v1
+        verify_and_import_pack(conn, v1, reg, user_id="reviewer-01", request_id="r1", now=NOW)
+
+        # DB-R03: Key disabled on disk before activation blocks v2
+        reg_disabled = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg_disabled[0]["enabled"] = False
+        reg_path.write_text(json.dumps(reg_disabled), encoding="utf-8")
+        with pytest.raises(TrustVerificationError) as exc_dis:
+            verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-dis", registry_path=reg_path, now=NOW)
+        assert exc_dis.value.code == "KEY_DISABLED"
+        reg_disabled[0]["enabled"] = True
+        reg_path.write_text(json.dumps(reg_disabled), encoding="utf-8")
+
+        # DB-R09: Tampered cached metadata fails duplicate import
+        with write_tx(conn):
+            conn.execute("UPDATE packs SET title = 'tampered' WHERE version = 1;")
+        with pytest.raises(TrustVerificationError) as exc_dup:
+            verify_and_import_pack(conn, v1, reg, user_id="reviewer-01", request_id="r-dup", now=NOW)
+        assert exc_dup.value.code == "STORAGE_ERROR"
+        with write_tx(conn):
+            conn.execute("UPDATE packs SET title = 'Winter v1' WHERE version = 1;")
+
+        # DB-R05: Altered chunk text is excluded from rebuild_fts_from_active
+        with write_tx(conn):
+            conn.execute("UPDATE chunks SET text = 'Altered';")
+            rebuilt = rebuild_fts_from_active(conn, registry=reg, now=NOW)
+        assert rebuilt == 0
+        with write_tx(conn):
+            conn.execute("UPDATE chunks SET text = 'Original v1 text.';")
+            rebuilt_ok = rebuild_fts_from_active(conn, registry=reg, now=NOW)
+        assert rebuilt_ok == 1
+
+        # DB-R02: Retained higher version without collection pointer blocks import
+        with write_tx(conn):
+            conn.execute("DELETE FROM collections;")
+        with pytest.raises(TrustVerificationError) as exc_hist:
+            verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-hist", now=NOW)
+        assert exc_hist.value.code == "STORAGE_ERROR"
+
+    # DB-R08: init_db closes file handle (can rename immediately) & rejects incompatible schema
+    renamed = tmp_path / "renamed.sqlite3"
+    db_path.rename(renamed)
+    bad_db = tmp_path / "bad.sqlite3"
+    with closing(sqlite3.connect(bad_db)) as bconn:
+        bconn.execute("CREATE TABLE users(id TEXT PRIMARY KEY);")
+    with pytest.raises(sqlite3.DatabaseError):
+        init_db(bad_db)
+
+
+def test_db_r04_init_demo_preserves_existing_state(tmp_path):
+    from contextlib import closing
+    from scripts.init_demo import upsert_demo_users, write_trust_registry
+
+    db_path = tmp_path / "demo.sqlite3"
+    reg_path = tmp_path / "reg.json"
+    init_db(db_path, invalidate_sessions=False)
+    upsert_demo_users(db_path, reader_password="pw1", reviewer_password="pw2")
+    write_trust_registry(reg_path, "A" * 44)
+
+    # Disable demo-reader and add custom publisher + session
+    import json
+    entries = json.loads(reg_path.read_text(encoding="utf-8"))
+    entries[0]["enabled"] = False
+    entries.append({"publisher_id": "other", "key_id": "k2", "public_key_b64": "B" * 44, "allowed_collections": ["c"], "allowed_access": ["public"], "enabled": True})
+    reg_path.write_text(json.dumps(entries), encoding="utf-8")
+    with closing(connect(db_path)) as conn:
+        with write_tx(conn):
+            conn.execute("UPDATE users SET enabled = 0 WHERE id = 'reader-01';")
+            conn.execute("INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash) VALUES ('s1', 'reviewer-01', '2027-01-01T00:00:00Z', 'c1');")
+
+    # Ordinary re-init preserves disabled flags, additional publisher, and active session
+    init_db(db_path, invalidate_sessions=False)
+    write_trust_registry(reg_path, "C" * 44, replace=False)
+    upsert_demo_users(db_path, reader_password="new", reviewer_password="new", replace_existing=False)
+
+    after_entries = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert len(after_entries) == 2
+    assert after_entries[0]["enabled"] is False
+    with closing(connect(db_path)) as conn:
+        assert conn.execute("SELECT enabled FROM users WHERE id = 'reader-01';").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sessions;").fetchone()[0] == 1

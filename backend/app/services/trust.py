@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
@@ -33,6 +34,10 @@ MAX_FUTURE_ISSUE_SKEW = timedelta(minutes=5)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RFC3339_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
+_DNS_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
 _CHECK_NAMES = ("signature", "scope", "hashes", "time", "version", "activation")
 
 CheckState = Literal["passed", "failed", "not_evaluated"]
@@ -101,7 +106,10 @@ def _parse_strict_json(raw: bytes, *, expect_object: bool = True) -> Any:
     def _no_const(_: str) -> Any:
         raise ValueError("Non-standard JSON constant")
 
-    parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    try:
+        parsed = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
     if expect_object and not isinstance(parsed, dict):
         raise ValueError("JSON root must be an object")
     return parsed
@@ -165,8 +173,20 @@ class TrustPackDocument(_StrictModel):
         if len(v) > 500 or any(c.isspace() for c in v):
             raise ValueError("source_url must be null or a valid HTTPS URL <= 500 chars")
         parts = urlsplit(v)
-        if parts.scheme != "https" or not parts.netloc or not parts.hostname or parts.username or parts.password:
-            raise ValueError("source_url must be a valid HTTPS URL without credentials")
+        if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+            raise ValueError("source_url must be a valid HTTPS URL without userinfo")
+        try:
+            _ = parts.port
+        except ValueError as exc:
+            raise ValueError("Invalid URL port") from exc
+        host = parts.hostname
+        if not host:
+            raise ValueError("Missing URL hostname")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not _DNS_HOST_RE.fullmatch(host):
+                raise ValueError("Invalid URL hostname") from None
         return v
 
     @field_validator("sha256")
@@ -188,6 +208,13 @@ class TrustPackPayload(_StrictModel):
     expires_at: str
     access: Literal["public", "reviewer"]
     documents: list[TrustPackDocument] = Field(min_length=1, max_length=30)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _exact_schema_version(cls, v: Any) -> int:
+        if type(v) is not int or v != 1:
+            raise ValueError("schema_version must be exact integer 1")
+        return v
 
     @field_validator("title")
     @classmethod
@@ -375,10 +402,12 @@ def verify_and_import_pack(
     request_id: str,
     policy_id: Sequence[str] | str | None = None,
     revalidate_before_activate: Callable[[], None] | None = None,
+    registry_path: Path | None = None,
+    clock: Callable[[], datetime] | None = None,
     now: datetime | None = None,
 ) -> ImportOutcome:
     """Verify a TrustPack fail-closed and atomically activate it in SQLite."""
-    current_now = now if now is not None else datetime.now(timezone.utc)
+    current_now = clock() if clock is not None else (now if now is not None else datetime.now(timezone.utc))
     now_iso = utc_now_iso(current_now)
     checks = _new_checks()
 
@@ -394,25 +423,114 @@ def verify_and_import_pack(
         raise
 
     pack_ref = f"{payload.publisher_id}:{payload.collection_id}:{payload.version}"
+    issued_dt = _parse_utc_rfc3339(payload.issued_at)
+    expires_dt = _parse_utc_rfc3339(payload.expires_at)
 
     try:
         with write_tx(conn):
             if revalidate_before_activate is not None:
                 revalidate_before_activate()
-            row = conn.execute(
+
+            # DB-R03: Re-check live registry & UTC clock inside the write transaction before activation.
+            activation_now = clock() if clock is not None else (
+                now if now is not None else datetime.now(timezone.utc)
+            )
+            activation_iso = utc_now_iso(activation_now)
+            if issued_dt > activation_now + MAX_FUTURE_ISSUE_SKEW:
+                checks["time"] = "failed"
+                raise TrustVerificationError(
+                    422, "FUTURE_ISSUE", "Package issue timestamp is too far in the future.", checks
+                )
+            if activation_now >= expires_dt:
+                checks["time"] = "failed"
+                raise TrustVerificationError(422, "EXPIRED", "Package has expired.", checks)
+
+            if registry_path is not None:
+                live_registry = load_trust_registry(registry_path)
+                live_entry = live_registry.get(envelope.key_id)
+                if live_entry is None:
+                    checks["signature"] = "failed"
+                    raise TrustVerificationError(
+                        422, "UNKNOWN_KEY", "Signing key is no longer in the trust registry.", checks
+                    )
+                if not live_entry.enabled:
+                    checks["signature"] = "failed"
+                    raise TrustVerificationError(
+                        422, "KEY_DISABLED", "Signing key was disabled before activation.", checks
+                    )
+                if (
+                    payload.publisher_id != live_entry.publisher_id
+                    or payload.collection_id not in live_entry.allowed_collections
+                    or payload.access not in live_entry.allowed_access
+                ):
+                    checks["scope"] = "failed"
+                    raise TrustVerificationError(
+                        422,
+                        "KEY_SCOPE_MISMATCH",
+                        "Signing key scope changed before activation.",
+                        checks,
+                    )
+
+            # DB-R02: Verify collection pointer & retained history consistency before any version/FTS decision.
+            cross_ptr = conn.execute(
                 """
-                SELECT col.current_pack_id, col.highest_version, p.payload_digest,
-                       p.title, p.access, p.issued_at, p.expires_at
+                SELECT 1
                 FROM collections AS col
                 JOIN packs AS p ON p.id = col.current_pack_id
-                WHERE col.publisher_id = ? AND col.collection_id = ?;
+                WHERE (p.publisher_id = ? AND p.collection_id = ?)
+                  AND (col.publisher_id != p.publisher_id OR col.collection_id != p.collection_id);
                 """,
+                (payload.publisher_id, payload.collection_id),
+            ).fetchone()
+            if cross_ptr is not None:
+                raise TrustVerificationError(
+                    503, "STORAGE_ERROR", "Inconsistent cross-collection pointer.", checks
+                )
+
+            col_row = conn.execute(
+                "SELECT current_pack_id, highest_version FROM collections WHERE publisher_id = ? AND collection_id = ?;",
                 (payload.publisher_id, payload.collection_id),
             ).fetchone()
 
             old_pack_id: int | None = None
-            if row is not None:
-                old_pack_id, highest_version, existing_digest, ex_title, ex_access, ex_issued, ex_expires = row
+            if col_row is None:
+                orphan = conn.execute(
+                    "SELECT 1 FROM packs WHERE publisher_id = ? AND collection_id = ?;",
+                    (payload.publisher_id, payload.collection_id),
+                ).fetchone()
+                if orphan is not None:
+                    raise TrustVerificationError(
+                        503, "STORAGE_ERROR", "Retained package history without collection pointer.", checks
+                    )
+            else:
+                old_pack_id, highest_version = col_row
+                ptr_row = conn.execute(
+                    """
+                    SELECT publisher_id, collection_id, version, payload_digest,
+                           title, access, issued_at, expires_at
+                    FROM packs
+                    WHERE id = ?;
+                    """,
+                    (old_pack_id,),
+                ).fetchone()
+                if ptr_row is None:
+                    raise TrustVerificationError(
+                        503, "STORAGE_ERROR", "Collection pointer does not resolve to an existing package.", checks
+                    )
+                ex_pub, ex_col, ex_ver, existing_digest, ex_title, ex_access, ex_issued, ex_expires = ptr_row
+                if (ex_pub, ex_col, ex_ver) != (payload.publisher_id, payload.collection_id, highest_version):
+                    raise TrustVerificationError(
+                        503, "STORAGE_ERROR", "Collection pointer does not match its identity or high-water mark.", checks
+                    )
+                newer_retained = conn.execute(
+                    "SELECT 1 FROM packs WHERE publisher_id = ? AND collection_id = ? AND version > ?;",
+                    (payload.publisher_id, payload.collection_id, highest_version),
+                ).fetchone()
+                if newer_retained is not None:
+                    raise TrustVerificationError(
+                        503, "STORAGE_ERROR", "Retained package version exceeds collection high-water mark.", checks
+                    )
+
                 if payload.version < highest_version:
                     checks["version"] = "failed"
                     raise TrustVerificationError(
@@ -420,12 +538,23 @@ def verify_and_import_pack(
                     )
                 if payload.version == highest_version:
                     if existing_digest == payload_digest:
-                        checks["version"] = "passed"
+                        # DB-R09: Verify installed cached metadata matches authenticated payload before 200.
                         doc_count = conn.execute(
                             "SELECT COUNT(*) FROM documents WHERE pack_id = ?;", (old_pack_id,)
                         ).fetchone()[0]
+                        if (
+                            ex_title != payload.title
+                            or ex_access != payload.access
+                            or ex_issued != payload.issued_at
+                            or ex_expires != payload.expires_at
+                            or doc_count != len(payload.documents)
+                        ):
+                            raise TrustVerificationError(
+                                503, "STORAGE_ERROR", "Installed package metadata integrity mismatch.", checks
+                            )
+                        checks["version"] = "passed"
                         record_audit_event(
-                            conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
+                            conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
                             outcome="accepted", reason_code="ALREADY_INSTALLED",
                             pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
                             safe_detail="Package version already installed.",
@@ -434,9 +563,10 @@ def verify_and_import_pack(
                             status_code=200,
                             reason="ALREADY_INSTALLED",
                             pack=PackSummary(
-                                id=old_pack_id, title=ex_title, version=highest_version,
-                                access=ex_access, publisher=payload.publisher_id,
-                                issued_at=ex_issued, expires_at=ex_expires, doc_count=doc_count,
+                                id=old_pack_id, title=payload.title, version=payload.version,
+                                access=payload.access, publisher=payload.publisher_id,
+                                issued_at=payload.issued_at, expires_at=payload.expires_at,
+                                doc_count=len(payload.documents),
                             ),
                             checks=checks,
                         )
@@ -459,7 +589,7 @@ def verify_and_import_pack(
                     payload.publisher_id, payload.collection_id, payload.version,
                     envelope.key_id, payload.title, payload.access,
                     payload.issued_at, payload.expires_at, payload_digest,
-                    sqlite3.Binary(raw_bytes), now_iso,
+                    sqlite3.Binary(raw_bytes), activation_iso,
                 ),
             )
             pack_id = int(cur.lastrowid)
@@ -477,6 +607,7 @@ def verify_and_import_pack(
                     (old_pack_id,),
                 )
 
+            expected_chunk_count = 0
             for doc in payload.documents:
                 doc_cur = conn.execute(
                     """
@@ -493,6 +624,7 @@ def verify_and_import_pack(
                 )
                 document_id = int(doc_cur.lastrowid)
                 for chunk in chunk_text(doc.text):
+                    expected_chunk_count += 1
                     c_cur = conn.execute(
                         """
                         INSERT INTO chunks(document_id, chunk_no, text, start_offset, end_offset)
@@ -517,11 +649,49 @@ def verify_and_import_pack(
                 (payload.publisher_id, payload.collection_id, pack_id, payload.version),
             )
 
-            record_audit_event(
-                conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
+            audit_id = record_audit_event(
+                conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
                 outcome="accepted", reason_code="ACCEPTED", pack_ref=pack_ref,
                 policy_id=policy_id, request_id=request_id, safe_detail="Package verified and activated.",
             )
+
+            # DB-R07: Verify all required activation mutations persisted before committing.
+            stored_pack = conn.execute(
+                "SELECT payload_digest FROM packs WHERE id = ?;", (pack_id,)
+            ).fetchone()
+            stored_col = conn.execute(
+                "SELECT current_pack_id, highest_version FROM collections WHERE publisher_id = ? AND collection_id = ?;",
+                (payload.publisher_id, payload.collection_id),
+            ).fetchone()
+            stored_docs = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE pack_id = ?;", (pack_id,)
+            ).fetchone()[0]
+            stored_chunks = conn.execute(
+                "SELECT COUNT(*) FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.pack_id = ?;",
+                (pack_id,),
+            ).fetchone()[0]
+            stored_fts = conn.execute(
+                "SELECT COUNT(*) FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+                "JOIN documents d ON d.id = c.document_id WHERE d.pack_id = ?;",
+                (pack_id,),
+            ).fetchone()[0]
+            stored_audit = conn.execute(
+                "SELECT 1 FROM audit_events WHERE id = ?;", (audit_id,)
+            ).fetchone()
+            if (
+                stored_pack is None
+                or stored_pack[0] != payload_digest
+                or stored_col != (pack_id, payload.version)
+                or stored_docs != len(payload.documents)
+                or stored_chunks != expected_chunk_count
+                or stored_fts != expected_chunk_count
+                or stored_audit is None
+            ):
+                checks["activation"] = "failed"
+                raise TrustVerificationError(
+                    503, "STORAGE_ERROR", "Package activation postcondition failed.", checks
+                )
+
             checks["activation"] = "passed"
             return ImportOutcome(
                 status_code=201,
@@ -540,6 +710,14 @@ def verify_and_import_pack(
             pack_ref=pack_ref, policy_id=policy_id, request_id=request_id, safe_detail=exc.message,
         )
         raise
+    except TrustRegistryError as exc:
+        checks["activation"] = "failed"
+        _record_rejection_best_effort(
+            conn, now_iso=now_iso, user_id=user_id, reason_code="STORAGE_ERROR",
+            pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
+            safe_detail="Trust registry unavailable during activation.",
+        )
+        raise TrustVerificationError(503, "STORAGE_ERROR", "Trust registry unavailable during activation.", checks) from exc
     except sqlite3.DatabaseError as exc:
         checks["activation"] = "failed"
         _record_rejection_best_effort(

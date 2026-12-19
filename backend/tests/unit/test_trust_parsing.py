@@ -152,10 +152,15 @@ def test_t06_oversized_upload_and_payload_rejected(tmp_path):
     "payload_raw",
     [
         b'{"schema_version":1,"schema_version":1}',
+        json.dumps(_valid_payload(schema_version=True)).encode("utf-8"),
+        json.dumps(_valid_payload(schema_version=1.0)).encode("utf-8"),
         json.dumps(_valid_payload(version=True)).encode("utf-8"),
         json.dumps(_valid_payload(version=1.5)).encode("utf-8"),
         json.dumps(_valid_payload(unknown_field="x")).encode("utf-8"),
         json.dumps(_valid_payload(doc_overrides={"source_url": "http://insecure.example"})).encode("utf-8"),
+        json.dumps(_valid_payload(doc_overrides={"source_url": "https://@example.com/doc"})).encode("utf-8"),
+        json.dumps(_valid_payload(doc_overrides={"source_url": "https://example.com:99999/doc"})).encode("utf-8"),
+        json.dumps(_valid_payload(doc_overrides={"source_url": "https://bad_host!.example/doc"})).encode("utf-8"),
         json.dumps(_valid_payload(doc_overrides={"text": "bad\x00char"})).encode("utf-8"),
         json.dumps(_valid_payload(doc_overrides={"text": "bad\r\nchar"})).encode("utf-8"),
     ],
@@ -171,3 +176,15 @@ def test_schema_invalid_signed_payloads_rejected(tmp_path, payload_raw):
         assert exc_info.value.status_code == 422
         assert exc_info.value.code == "SCHEMA_INVALID"
         assert conn.execute("SELECT COUNT(*) FROM packs;").fetchone()[0] == 0
+
+
+def test_db_r06_deeply_nested_json_rejected_cleanly(tmp_path):
+    from backend.app.db import connect
+
+    db_path, priv, reg = _setup(tmp_path)
+    nested = b'{"format":"kavach-trustpack/v1","key_id":"k1","payload_b64":"e30=","signature_b64":"AAAA","x":' + (b"[" * 1200) + (b"]" * 1200) + b"}"
+    with connect(db_path) as conn:
+        with pytest.raises(TrustVerificationError) as exc_info:
+            verify_and_import_pack(conn, nested, reg, user_id="reviewer-01", request_id="r6", now=NOW)
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.code == "MALFORMED_ENVELOPE"
