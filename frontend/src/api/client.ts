@@ -1,14 +1,4 @@
-import type {
-  ApiErrorPayload,
-  AskData,
-  AuditData,
-  AuthData,
-  HealthData,
-  ImportData,
-  PackDocumentsData,
-  PackSummary,
-  SearchData,
-} from "../types/api";
+import type { ApiErrorPayload } from "../types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -31,22 +21,60 @@ export class ApiError extends Error {
   }
 }
 
+export class StaleSessionError extends Error {
+  constructor() {
+    super("Session changed while request was in flight.");
+  }
+}
+
 let csrfToken: string | null = null;
+let authEpoch = 0;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token;
 }
 
-async function requestJson<T>(
-  path: string,
-  options: {
-    method?: "GET" | "POST";
-    body?: BodyInit;
-    isJson?: boolean;
-    requireCsrf?: boolean;
-  } = {},
-): Promise<T> {
-  const { method = "GET", body, isJson = true, requireCsrf = false } = options;
+export function getCsrfToken(): string | null {
+  return csrfToken;
+}
+
+export function getAuthEpoch(): number {
+  return authEpoch;
+}
+
+export function bumpAuthEpoch(): number {
+  authEpoch += 1;
+  csrfToken = null;
+  return authEpoch;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export interface RequestOptions {
+  method?: "GET" | "POST";
+  body?: BodyInit;
+  isJson?: boolean;
+  requireCsrf?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  notifyOn401?: boolean;
+}
+
+export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    method = "GET",
+    body,
+    isJson = true,
+    requireCsrf = false,
+    signal,
+    timeoutMs = 15_000,
+    notifyOn401 = true,
+  } = options;
+
+  const requestEpoch = authEpoch;
   const headers: Record<string, string> = {};
   if (isJson && body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -55,6 +83,26 @@ async function requestJson<T>(
     headers["X-CSRF-Token"] = csrfToken;
   }
 
+  const controller = new AbortController();
+  let timedOut = false;
+  let userAborted = false;
+
+  const onExternalAbort = () => {
+    userAborted = true;
+    controller.abort();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      throw new ApiError(0, "ABORTED", "Request cancelled.");
+    }
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   let response: Response;
   try {
     response = await fetch(`/api/v1${path}`, {
@@ -62,9 +110,33 @@ async function requestJson<T>(
       credentials: "include",
       headers,
       body,
+      signal: controller.signal,
     });
   } catch {
-    throw new ApiError(0, "BACKEND_UNREACHABLE", "Local backend at 127.0.0.1:8000 is unreachable.");
+    if (userAborted) {
+      throw new ApiError(0, "ABORTED", "Request cancelled in the browser.");
+    }
+    if (timedOut) {
+      throw new ApiError(
+        0,
+        "REQUEST_TIMEOUT",
+        "Request timed out waiting for the local backend.",
+      );
+    }
+    throw new ApiError(
+      0,
+      "BACKEND_UNREACHABLE",
+      "Local backend at 127.0.0.1:8000 is unreachable.",
+    );
+  } finally {
+    window.clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (requestEpoch !== authEpoch) {
+    throw new StaleSessionError();
   }
 
   if (response.status === 204) {
@@ -73,13 +145,29 @@ async function requestJson<T>(
 
   let parsed: { request_id?: string; data?: T; error?: ApiErrorPayload } | null = null;
   try {
-    parsed = await response.json();
+    parsed = (await response.json()) as {
+      request_id?: string;
+      data?: T;
+      error?: ApiErrorPayload;
+    };
   } catch {
-    throw new ApiError(response.status, "INVALID_RESPONSE", "Unexpected non-JSON response from backend.");
+    throw new ApiError(
+      response.status,
+      "INVALID_RESPONSE",
+      "Unexpected non-JSON response from backend.",
+    );
+  }
+
+  if (requestEpoch !== authEpoch) {
+    throw new StaleSessionError();
   }
 
   if (!response.ok || parsed?.error) {
     const err = parsed?.error;
+    if (response.status === 401 && notifyOn401 && unauthorizedHandler) {
+      bumpAuthEpoch();
+      unauthorizedHandler();
+    }
     throw new ApiError(
       response.status,
       err?.code ?? "HTTP_ERROR",
@@ -91,74 +179,3 @@ async function requestJson<T>(
 
   return parsed?.data as T;
 }
-
-export const api = {
-  health(): Promise<HealthData> {
-    return requestJson<HealthData>("/health");
-  },
-  async login(username: string, password: string): Promise<AuthData> {
-    const data = await requestJson<AuthData>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ username, password }),
-    });
-    setCsrfToken(data.csrf_token);
-    return data;
-  },
-  async me(): Promise<AuthData> {
-    const data = await requestJson<AuthData>("/auth/me");
-    setCsrfToken(data.csrf_token);
-    return data;
-  },
-  async logout(): Promise<void> {
-    await requestJson<void>("/auth/logout", {
-      method: "POST",
-      requireCsrf: true,
-    });
-    setCsrfToken(null);
-  },
-  listPacks(): Promise<{ packs: PackSummary[] }> {
-    return requestJson<{ packs: PackSummary[] }>("/packs");
-  },
-  importPack(file: File): Promise<ImportData> {
-    const form = new FormData();
-    form.append("file", file);
-    return requestJson<ImportData>("/packs/import", {
-      method: "POST",
-      body: form,
-      isJson: false,
-      requireCsrf: true,
-    });
-  },
-  getPackDocuments(packId: number): Promise<PackDocumentsData> {
-    return requestJson<PackDocumentsData>(`/packs/${packId}/documents`);
-  },
-  search(query: string, packId?: number): Promise<SearchData> {
-    const payload: { query: string; pack_id?: number } = { query };
-    if (packId !== undefined) {
-      payload.pack_id = packId;
-    }
-    return requestJson<SearchData>("/search", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      requireCsrf: true,
-    });
-  },
-  ask(question: string, packId?: number): Promise<AskData> {
-    const payload: { question: string; pack_id?: number } = { question };
-    if (packId !== undefined) {
-      payload.pack_id = packId;
-    }
-    return requestJson<AskData>("/ask", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      requireCsrf: true,
-    });
-  },
-  listAudit(limit = 50, beforeId?: number): Promise<AuditData> {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (beforeId !== undefined) {
-      params.set("before_id", String(beforeId));
-    }
-    return requestJson<AuditData>(`/audit?${params.toString()}`);
-  },
-};

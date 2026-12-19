@@ -1,151 +1,140 @@
-import { useEffect, useState } from "react";
-import { BookOpen, ClipboardList, FileUp, Home, LogOut, MessageSquare } from "lucide-react";
-import { api } from "./api/client";
-import { ShieldLogo } from "./components/ShieldLogo";
+import { useCallback, useEffect, useState } from "react";
+import { fetchMe, logout } from "./api/auth";
+import { ApiError, setUnauthorizedHandler, StaleSessionError } from "./api/client";
+import { AppShell } from "./components/AppShell";
+import { LoadingState } from "./components/LoadingState";
+import type { WorkspaceTab } from "./components/Sidebar";
 import { AskPage } from "./pages/AskPage";
 import { AuditPage } from "./pages/AuditPage";
 import { ImportPage } from "./pages/ImportPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SignInPage } from "./pages/SignInPage";
-import type { UserInfo } from "./types/api";
+import type { HealthData, UserInfo } from "./types/api";
 
-type Tab = "overview" | "library" | "ask" | "import" | "audit";
+const PAGE_TITLES: Record<WorkspaceTab, string> = {
+  overview: "Overview",
+  library: "Knowledge Library",
+  ask: "Ask KAVACH",
+  import: "Import TrustPack",
+  audit: "Security Audit Log",
+};
 
 export function App() {
   const [user, setUser] = useState<UserInfo | null>(null);
+  const [health, setHealth] = useState<HealthData | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
-  const [tab, setTab] = useState<Tab>("overview");
+  const [startupError, setStartupError] = useState<{ code: string; message: string } | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [tab, setTab] = useState<WorkspaceTab>("overview");
+
+  const clearProtectedState = useCallback(() => {
+    setUser(null);
+    setHealth(null);
+    setLogoutError(null);
+    setTab("overview");
+  }, []);
 
   useEffect(() => {
-    let active = true;
-    api.me()
+    setUnauthorizedHandler(clearProtectedState);
+    return () => setUnauthorizedHandler(null);
+  }, [clearProtectedState]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchMe(controller.signal)
       .then((res) => {
-        if (active) {
-          setUser(res.user);
-        }
+        setUser(res.user);
+        setStartupError(null);
       })
-      .catch(() => {
-        if (active) {
-          setUser(null);
+      .catch((err) => {
+        if (controller.signal.aborted || err instanceof StaleSessionError) {
+          return;
+        }
+        setUser(null);
+        if (err instanceof ApiError && err.status !== 401) {
+          setStartupError({ code: err.code, message: err.message });
         }
       })
       .finally(() => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setCheckingSession(false);
         }
       });
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, []);
 
   async function handleLogout() {
+    setLoggingOut(true);
+    setLogoutError(null);
     try {
-      await api.logout();
+      await logout();
+      clearProtectedState();
+    } catch (err) {
+      setLogoutError(
+        err instanceof ApiError
+          ? `${err.code}: ${err.message} (Server-side session revocation could not be confirmed.)`
+          : "Sign out failed; server-side session revocation could not be confirmed.",
+      );
     } finally {
-      setUser(null);
-      setTab("overview");
+      setLoggingOut(false);
     }
   }
 
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <ShieldLogo />
-          <div>
-            <p className="brand-title">KAVACH TrustPack</p>
-            <p className="brand-tagline">When connectivity disappears, trust shouldn&apos;t.</p>
+  if (checkingSession) {
+    return (
+      <div className="signin-page">
+        <div className="signin-wrap">
+          <div className="card">
+            <LoadingState message="Checking local session..." />
           </div>
         </div>
+      </div>
+    );
+  }
 
-        {user && (
-          <>
-            <nav className="nav-tabs" aria-label="Primary workspace navigation">
-              <button
-                type="button"
-                className={`nav-tab ${tab === "overview" ? "active" : ""}`}
-                onClick={() => setTab("overview")}
-              >
-                <Home size={16} aria-hidden="true" />
-                Overview
-              </button>
-              <button
-                type="button"
-                className={`nav-tab ${tab === "library" ? "active" : ""}`}
-                onClick={() => setTab("library")}
-              >
-                <BookOpen size={16} aria-hidden="true" />
-                Library
-              </button>
-              <button
-                type="button"
-                className={`nav-tab ${tab === "ask" ? "active" : ""}`}
-                onClick={() => setTab("ask")}
-              >
-                <MessageSquare size={16} aria-hidden="true" />
-                Ask
-              </button>
-              {user.role === "reviewer" && (
-                <>
-                  <button
-                    type="button"
-                    className={`nav-tab ${tab === "import" ? "active" : ""}`}
-                    onClick={() => setTab("import")}
-                  >
-                    <FileUp size={16} aria-hidden="true" />
-                    Import
-                  </button>
-                  <button
-                    type="button"
-                    className={`nav-tab ${tab === "audit" ? "active" : ""}`}
-                    onClick={() => setTab("audit")}
-                  >
-                    <ClipboardList size={16} aria-hidden="true" />
-                    Audit
-                  </button>
-                </>
-              )}
-            </nav>
+  if (!user) {
+    return (
+      <SignInPage
+        startupError={startupError}
+        onSuccess={(auth) => {
+          setStartupError(null);
+          setLogoutError(null);
+          setUser(auth.user);
+          setTab("overview");
+        }}
+      />
+    );
+  }
 
-            <div className="user-bar">
-              <span className="badge badge-neutral">
-                {user.id} · {user.role}
-              </span>
-              <button type="button" className="btn btn-secondary" onClick={() => void handleLogout()}>
-                <LogOut size={16} aria-hidden="true" />
-                Sign out
-              </button>
-            </div>
-          </>
+  const effectiveTab: WorkspaceTab =
+    user.role !== "reviewer" && (tab === "import" || tab === "audit") ? "overview" : tab;
+
+  return (
+    <AppShell
+      user={user}
+      activeTab={effectiveTab}
+      pageTitle={PAGE_TITLES[effectiveTab]}
+      health={health}
+      logoutError={logoutError}
+      loggingOut={loggingOut}
+      onSelectTab={(next) => {
+        setLogoutError(null);
+        setTab(next);
+      }}
+      onLogout={() => void handleLogout()}
+    >
+      {/* Key by user.id so switching roles never retains prior component state */}
+      <div key={user.id}>
+        {effectiveTab === "overview" && (
+          <OverviewPage user={user} onHealthUpdate={setHealth} onNavigate={setTab} />
         )}
-      </header>
-
-      <main className="main-content">
-        {checkingSession ? (
-          <div className="card">Checking local session...</div>
-        ) : !user ? (
-          <SignInPage
-            onSuccess={(auth) => {
-              setUser(auth.user);
-              setTab("overview");
-            }}
-          />
-        ) : (
-          <>
-            {tab === "overview" && <OverviewPage user={user} onNavigate={setTab} />}
-            {tab === "library" && <LibraryPage />}
-            {tab === "ask" && <AskPage />}
-            {tab === "import" && user.role === "reviewer" && <ImportPage />}
-            {tab === "audit" && user.role === "reviewer" && <AuditPage />}
-          </>
-        )}
-      </main>
-
-      <footer className="footer-note">
-        KAVACH TrustPack · Independent AWS Winter Hacks 2026 prototype · Public and fictional demonstration data only
-      </footer>
-    </div>
+        {effectiveTab === "library" && <LibraryPage />}
+        {effectiveTab === "ask" && <AskPage health={health} />}
+        {effectiveTab === "import" && user.role === "reviewer" && <ImportPage />}
+        {effectiveTab === "audit" && user.role === "reviewer" && <AuditPage />}
+      </div>
+    </AppShell>
   );
 }

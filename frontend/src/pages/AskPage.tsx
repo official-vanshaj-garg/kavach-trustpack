@@ -1,37 +1,41 @@
-import { FormEvent, useEffect, useState } from "react";
-import { AlertCircle, BookOpen, Cpu, Send } from "lucide-react";
-import { ApiError, api } from "../api/client";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { AlertCircle, Cpu, Send, Square } from "lucide-react";
+import { askQuestion } from "../api/ask";
+import { ApiError, StaleSessionError } from "../api/client";
+import { listPacks } from "../api/packs";
+import { ErrorState } from "../components/ErrorState";
+import { EvidenceCard } from "../components/EvidenceCard";
+import { LoadingState } from "../components/LoadingState";
 import { SourceDrawer } from "../components/SourceDrawer";
-import type { AskData, Evidence, PackSummary } from "../types/api";
+import type { AskData, Evidence, HealthData, PackSummary } from "../types/api";
 
 const EXAMPLE_PROMPTS = [
-  "What should we prepare before a cold wave?",
-  "What does the fictional demo checklist say about a spare torch battery?",
-  "How should we reduce exposure to cold wind?",
+  "What should I prepare before a cold wave?",
+  "Should I wear multiple clothing layers?",
+  "Which item was added to the fictional v2 checklist?",
+  "Why store water when pipes might freeze?",
 ];
 
-export function AskPage() {
+export function AskPage({ health }: { health: HealthData | null }) {
   const [packs, setPacks] = useState<PackSummary[]>([]);
   const [selectedPackId, setSelectedPackId] = useState<string>("");
   const [question, setQuestion] = useState("");
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<AskData | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ code: string; message: string; requestId?: string | null } | null>(null);
   const [drawerEvidence, setDrawerEvidence] = useState<Evidence | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    let active = true;
-    api.listPacks()
-      .then((res) => {
-        if (active) {
-          setPacks(res.packs);
-        }
-      })
+    const controller = new AbortController();
+    listPacks(controller.signal)
+      .then((res) => setPacks(res.packs))
       .catch(() => {
-        // Handled cleanly on Ask submit if backend is unavailable.
+        // Ask submission handles unavailable backend directly.
       });
     return () => {
-      active = false;
+      controller.abort();
+      abortRef.current?.abort();
     };
   }, []);
 
@@ -40,31 +44,51 @@ export function AskPage() {
     if (!question.trim() || pending) {
       return;
     }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setPending(true);
     setError(null);
     setResult(null);
     try {
       const packId = selectedPackId ? Number(selectedPackId) : undefined;
-      const data = await api.ask(question.trim(), packId);
+      const data = await askQuestion(question.trim(), packId, controller.signal);
       setResult(data);
     } catch (err) {
-      setError(err instanceof ApiError ? `${err.code}: ${err.message}` : "Unable to complete request.");
+      if (err instanceof StaleSessionError) {
+        return;
+      }
+      if (err instanceof ApiError) {
+        setError({ code: err.code, message: err.message, requestId: err.requestId });
+      } else {
+        setError({ code: "ASK_FAILED", message: "Unable to complete question." });
+      }
     } finally {
+      abortRef.current = null;
       setPending(false);
     }
+  }
+
+  function handleCancel() {
+    abortRef.current?.abort();
   }
 
   return (
     <div>
       <div className="page-header">
-        <h1>Ask Authorized Evidence</h1>
-        <p>
-          Questions run strictly offline over verified, authorized passages. The backend composes authoritative answers from exact excerpts.
-        </p>
+        <div>
+          <h1>Ask KAVACH</h1>
+          <p>
+            Evidence-linked offline assistance over authorized packages. Authoritative answers are composed strictly from verified excerpts.
+          </p>
+        </div>
+        <span className={`badge ${health?.ai_ready ? "badge-accepted" : "badge-review"}`}>
+          <Cpu size={14} aria-hidden="true" />
+          {health ? (health.ai_ready ? `Local AI ready (${health.model})` : `Source-only fallback (${health.model} unavailable)`) : "Local AI status unknown"}
+        </span>
       </div>
 
       <section className="card">
-        <div className="chip-row" aria-label="Example questions">
+        <div className="chip-row" aria-label="Supported demonstration questions">
           {EXAMPLE_PROMPTS.map((prompt) => (
             <button
               key={prompt}
@@ -106,25 +130,35 @@ export function AskPage() {
               maxLength={500}
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Ask about cold-wave preparedness or the fictional kit checklist..."
+              placeholder="Ask about cold-wave preparedness or the fictional checklist..."
               disabled={pending}
               required
             />
           </div>
 
-          <button type="submit" className="btn btn-primary" disabled={pending || !question.trim()}>
-            <Send size={18} aria-hidden="true" />
-            {pending ? "Evaluating authorized evidence..." : "Ask locally"}
-          </button>
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <button type="submit" className="btn btn-primary" disabled={pending || !question.trim()}>
+              <Send size={16} aria-hidden="true" />
+              {pending ? "Evaluating authorized evidence..." : "Ask locally"}
+            </button>
+            {pending && (
+              <button type="button" className="btn btn-secondary" onClick={handleCancel}>
+                <Square size={14} aria-hidden="true" />
+                Cancel wait
+              </button>
+            )}
+          </div>
+          {pending && (
+            <p style={{ fontSize: 12, color: "var(--muted)", margin: "8px 0 0" }}>
+              Cancelling stops waiting in the browser; any active local model generation finishes on the backend before freeing the slot.
+            </p>
+          )}
         </form>
       </section>
 
-      {error && (
-        <div className="alert alert-error" role="alert">
-          <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>{error}</span>
-        </div>
-      )}
+      {pending && <LoadingState message="Checking Cedar QueryPack authorization and retrieving local evidence..." />}
+
+      {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
 
       {result && (
         <section className="card" aria-live="polite">
@@ -139,7 +173,9 @@ export function AskPage() {
           {result.mode === "no_evidence" && (
             <div className="alert alert-warning">
               <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-              <span>No authorized evidence found for this question.</span>
+              <span>
+                No authorized supporting evidence found. Try a supported preparedness question or broaden the selected package scope.
+              </span>
             </div>
           )}
 
@@ -155,7 +191,7 @@ export function AskPage() {
           )}
 
           {result.mode === "ai" && (
-            <div>
+            <div style={{ marginBottom: 16 }}>
               <h2>Verified Excerpt Answer</h2>
               <div className="quote-box">{result.answer}</div>
             </div>
@@ -163,23 +199,15 @@ export function AskPage() {
 
           {result.citations.length > 0 && (
             <div>
-              <h3>Cited Sources ({result.citations.length})</h3>
-              <div style={{ display: "grid", gap: 10 }}>
+              <h3>Supporting Sources ({result.citations.length})</h3>
+              <div style={{ display: "grid", gap: 12 }}>
                 {result.citations.map((c) => (
-                  <article key={c.citation_id} className="check-row" style={{ alignItems: "flex-start" }}>
-                    <div>
-                      <strong>{c.citation_id} · {c.title}</strong>
-                      <p className="meta-row" style={{ margin: "4px 0 0" }}>
-                        <span>v{c.version}</span>
-                        <span>{c.source_name}</span>
-                        <span>{c.source_section}</span>
-                      </p>
-                    </div>
-                    <button type="button" className="btn btn-secondary" onClick={() => setDrawerEvidence(c)}>
-                      <BookOpen size={16} aria-hidden="true" />
-                      Source
-                    </button>
-                  </article>
+                  <EvidenceCard
+                    key={c.citation_id}
+                    evidence={c}
+                    onInspect={setDrawerEvidence}
+                    showExcerpt={result.mode !== "ai"}
+                  />
                 ))}
               </div>
             </div>

@@ -1,38 +1,55 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, ChevronRight, RefreshCw } from "lucide-react";
-import { ApiError, api } from "../api/client";
+import { useCallback, useEffect, useState } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
+import { listAudit } from "../api/audit";
+import { ApiError, StaleSessionError } from "../api/client";
+import { EmptyState } from "../components/EmptyState";
+import { ErrorState } from "../components/ErrorState";
+import { LoadingState } from "../components/LoadingState";
 import type { AuditEvent } from "../types/api";
 
 export function AuditPage() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ code: string; message: string; requestId?: string | null } | null>(null);
 
-  async function loadPage(beforeId?: number) {
+  const loadPage = useCallback(async (beforeId?: number, signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.listAudit(50, beforeId);
+      const data = await listAudit(50, beforeId, signal);
       setEvents(data.events);
       setNextCursor(data.next_cursor);
     } catch (err) {
-      setError(err instanceof ApiError ? `${err.code}: ${err.message}` : "Failed to load audit log.");
+      if (signal?.aborted || err instanceof StaleSessionError) {
+        return;
+      }
+      setError(
+        err instanceof ApiError
+          ? { code: err.code, message: err.message, requestId: err.requestId }
+          : { code: "AUDIT_FAILED", message: "Failed to load audit log." },
+      );
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
-    void loadPage();
-  }, []);
+    const controller = new AbortController();
+    void loadPage(undefined, controller.signal);
+    return () => controller.abort();
+  }, [loadPage]);
 
   return (
     <div>
-      <div className="page-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap" }}>
+      <div className="page-header">
         <div>
           <h1>Security Audit Log</h1>
-          <p>Reviewer-only local audit trail of import verification outcomes and denied protected requests.</p>
+          <p>
+            Reviewer-only local event log (local SQLite records; not tamper-proof against local OS admin access).
+          </p>
         </div>
         <button type="button" className="btn btn-secondary" onClick={() => void loadPage()} disabled={loading}>
           <RefreshCw size={16} aria-hidden="true" />
@@ -40,18 +57,13 @@ export function AuditPage() {
         </button>
       </div>
 
-      {error && (
-        <div className="alert alert-error" role="alert">
-          <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>{error}</span>
-        </div>
-      )}
+      {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
 
       <section className="card">
         {loading ? (
-          <p style={{ color: "var(--muted)", margin: 0 }}>Loading audit events...</p>
+          <LoadingState message="Loading audit events..." />
         ) : events.length === 0 ? (
-          <p style={{ color: "var(--muted)", margin: 0 }}>No audit events recorded yet.</p>
+          <EmptyState message="No audit events recorded yet." />
         ) : (
           <>
             <div className="table-wrap">
@@ -64,6 +76,7 @@ export function AuditPage() {
                     <th>Reason</th>
                     <th>Package</th>
                     <th>Policy ID</th>
+                    <th>Request ID</th>
                     <th>Detail</th>
                   </tr>
                 </thead>
@@ -80,6 +93,7 @@ export function AuditPage() {
                       <td><code>{ev.reason_code}</code></td>
                       <td>{ev.pack_ref ?? "—"}</td>
                       <td>{ev.policy_id ?? "—"}</td>
+                      <td><code>{ev.request_id}</code></td>
                       <td>{ev.safe_detail}</td>
                     </tr>
                   ))}
