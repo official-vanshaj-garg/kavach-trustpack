@@ -283,7 +283,23 @@ def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
         with pytest.raises(TrustVerificationError) as exc_dis:
             verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-dis", registry_path=reg_path, now=NOW)
         assert exc_dis.value.code == "KEY_DISABLED"
+
+        # DB-R03: Public-key rotation under the same key_id rejects stale signature
+        rotated_priv = Ed25519PrivateKey.generate()
+        rotated_pub_b64 = base64.b64encode(
+            rotated_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ).decode("ascii")
+        reg_rotated = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg_rotated[0]["enabled"] = True
+        reg_rotated[0]["public_key_b64"] = rotated_pub_b64
+        reg_path.write_text(json.dumps(reg_rotated), encoding="utf-8")
+        with pytest.raises(TrustVerificationError) as exc_rot:
+            verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-rot", registry_path=reg_path, now=NOW)
+        assert exc_rot.value.code == "BAD_SIGNATURE"
+        assert conn.execute("SELECT highest_version FROM collections;").fetchone()[0] == 1
+
         reg_disabled[0]["enabled"] = True
+        reg_disabled[0]["public_key_b64"] = reg["k1"].public_key_b64
         reg_path.write_text(json.dumps(reg_disabled), encoding="utf-8")
 
         # DB-R09: Tampered cached metadata fails duplicate import

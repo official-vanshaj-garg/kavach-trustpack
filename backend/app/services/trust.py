@@ -412,9 +412,10 @@ def verify_and_import_pack(
     checks = _new_checks()
 
     try:
-        envelope, _payload_bytes, payload, payload_digest = _verify_envelope_and_payload(
+        envelope, payload_bytes, payload, payload_digest = _verify_envelope_and_payload(
             raw_bytes, registry, now=current_now, checks=checks
         )
+        signature_bytes = _decode_b64_strict(envelope.signature_b64)
     except TrustVerificationError as exc:
         _record_rejection_best_effort(
             conn, now_iso=now_iso, user_id=user_id, reason_code=exc.code,
@@ -458,6 +459,16 @@ def verify_and_import_pack(
                     raise TrustVerificationError(
                         422, "KEY_DISABLED", "Signing key was disabled before activation.", checks
                     )
+                try:
+                    live_entry.public_key().verify(signature_bytes, SIGNING_DOMAIN + payload_bytes)
+                except InvalidSignature as exc:
+                    checks["signature"] = "failed"
+                    raise TrustVerificationError(
+                        422,
+                        "BAD_SIGNATURE",
+                        "The package signature could not be verified against the live public key.",
+                        checks,
+                    ) from exc
                 if (
                     payload.publisher_id != live_entry.publisher_id
                     or payload.collection_id not in live_entry.allowed_collections
