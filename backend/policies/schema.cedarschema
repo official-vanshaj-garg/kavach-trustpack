@@ -1,0 +1,31 @@
+// KAVACH TrustPack Cedar schema (docs/contracts.md §4).
+// All entity attributes are derived by the backend, never by the browser.
+
+// Authenticated, enabled local account. role: "reader" | "reviewer".
+entity User {
+  role: String,
+};
+
+// The single local workspace, id "local".
+entity Workspace;
+
+// Verified pack, id "publisher_id:collection_id:version".
+// access: signed "public" | "reviewer"; active: current pointer and version;
+// valid: trust, registry and time checks pass at read time.
+entity Pack {
+  access: String,
+  active: Bool,
+  valid: Bool,
+};
+
+action ImportPack, ListPacks, ViewAudit appliesTo {
+  principal: [User],
+  resource: [Workspace],
+  context: {},
+};
+
+action ViewPack, QueryPack appliesTo {
+  principal: [User],
+  resource: [Pack],
+  context: {},
+};
