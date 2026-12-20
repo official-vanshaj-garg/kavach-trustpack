@@ -40,7 +40,14 @@ The I6 tests use real HTTP (FastAPI TestClient on `http://127.0.0.1:8000`), real
 - no ViewPack on list → 1;
 - Cedar error treated as allow → 1.
 
-The frontend suite (`npm test`) was not run on this machine because npm is blocked by machine policy. Its own branch review recorded 14 passing tests.
+### Continuous integration (GitHub Actions `release-check`, Ubuntu, commit `6899f1f`)
+
+| Job | Result |
+| --- | --- |
+| Backend: `pip install -r requirements.lock`, `scripts/install_cedar.py`, `pytest backend/tests -q` | 425 passed with the real Linux x86_64 Cedar 4.16.0 binary |
+| Frontend (Node 22): `npm ci`, `npm run typecheck`, `npm test`, `npm run build` | typecheck clean, 15 tests in 3 files passed, Vite built 1602 modules |
+
+`npm ci` reports 6 advisories (3 moderate, 3 critical) in development-only tooling. The production dependency audit was previously zero (handover UI-R08). Development servers are not used at runtime.
 
 ## Live server walkthrough
 
@@ -69,6 +76,21 @@ The frontend suite (`npm test`) was not run on this machine because npm is block
 | `Host: localhost:8000` or `X-Forwarded-For` | 403 |
 | Listening sockets | `127.0.0.1:8000` only |
 
+## Browser walkthrough (built UI served by FastAPI at `http://127.0.0.1:8000/`)
+
+The CI-built `frontend/dist` artifact from the same branch was served by `create_production_app` and driven in Chromium:
+
+| Screen | Observed |
+| --- | --- |
+| Sign in (reviewer) | Overview shows `SQLite DB: Ready`, `AWS Cedar: Ready`, `Local AI: Unavailable`, `reviewer-01 · reviewer`, 5 tabs |
+| Import | v1, v2 and reviewer-training v1 `ACCEPTED` with every check Passed. Tampered v3 shows `BAD_SIGNATURE`, signature Failed and the other checks Not evaluated, "not activated"; v2 remains in "Active Packages After Operation" |
+| Library (reviewer) | search `KAVACHFROSTCANARY42` → 1 result "C1 · Fictional reviewer note", both packs listed |
+| Ask (reviewer) | "Source-only fallback (gemma4:e2b unavailable)", "AI answer unavailable. Verified sources only.", 4 cited v2/v1 passages with IMD/NCDC source names |
+| Audit | rows for ACCEPTED ×3 and BAD_SIGNATURE with `policy_id` `workspace-reviewer` and request IDs |
+| Sign out → sign in (reader) | tabs Overview, Library and Ask only; server session table holds only the reader session |
+| Library (reader) | only the public v2 pack; canary search → "Search Results (0)"; canary absent from the page |
+| Direct API from the reader's browser session | `POST /packs/import` → 403 `POLICY_DENIED`; `GET /audit` → 403 |
+
 ## Latency (perf_counter, same machine)
 
 | Measure | Result | Target (blueprint §04) |
@@ -80,6 +102,5 @@ The frontend suite (`npm test`) was not run on this machine because npm is block
 ## Not measured or not claimed
 
 - **Local AI:** the release runs source-only (`ai_ready: false`). No Gemma latency or grounding results are claimed.
-- **Built UI:** the browser UI was not rebuilt or exercised on this branch (npm blocked on this machine).
 - **Offline with network interfaces disabled:** not yet recorded on this branch. The runtime makes no external calls by design, and only loopback listeners were observed.
 - **Windows:** this branch is untested on Windows.

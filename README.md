@@ -22,7 +22,7 @@ Verified on the integration branch (`feat/i6-integration`); see [results](docs/r
 
 **Honest limits.**
 - **AI is source-only.** Ask returns the cited source passages (`mode: "sources"`), not generated text. Local Gemma selection via Ollama exists in `local_ai.py` but is disabled by default, and no offline model run was verified for this release.
-- **Frontend not rebuilt for this branch.** The React UI (`frontend/`) builds with `npm ci && npm run build` and is served by FastAPI from `frontend/dist`. It was built and browser-tested in independent review of its own branch, but has not been rebuilt against this integrated backend. The Developer B laptop has npm blocked by machine policy.
+- **Frontend.** The React UI is built in CI (`npm ci && npm run build`) and was clicked through end to end against this backend (see results). Build it locally with Node 22 before running.
 - **Platform testing.** Tested on macOS arm64. Windows was verified for the Cedar installer and earlier branches only.
 
 ## Quick start
@@ -86,7 +86,7 @@ The policies are in [`backend/policies/policy.cedar`](backend/policies/policy.ce
 .venv/bin/python -m pytest backend/tests -q
 ```
 
-The suite has 425 backend tests, including real-Cedar, real-SQLite, signed-package and end-to-end HTTP tests. The Cedar tests fail rather than skip if the CLI is missing. Frontend tests run with `cd frontend && npm test`.
+The suite has 425 backend tests, including real-Cedar, real-SQLite, signed-package and end-to-end HTTP tests; the Cedar tests fail rather than skip if the CLI is missing. Frontend: `cd frontend && npm test` (15 tests). Both run in GitHub Actions (`.github/workflows/release-check.yml`).
 
 ## Architecture
 
