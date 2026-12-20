@@ -1,11 +1,12 @@
-import { Backpack, BookOpen, Ellipsis, History, House, LogOut, Search, UploadCloud } from "lucide-react";
+import { Backpack, BookOpen, Ellipsis, History, House, LogOut, Search, ShieldCheck, UploadCloud } from "lucide-react";
 import type { UserInfo } from "../types/api";
 import { Brand } from "./ShieldLogo";
 import { Popover } from "./Popover";
 
 export const titles = {
   overview: "Home",
-  kit: "My Kit",
+  kit: "My Readiness",
+  trust: "TrustLens",
   library: "Field Guide",
   ask: "Find Guidance",
   import: "Manage Updates",
@@ -52,11 +53,12 @@ export function Sidebar({ user, activeTab, onSelectTab, onLogout, loggingOut }: 
       <nav aria-label="Primary sections">
         <div className="nav-group">Workspace</div>
         {link("overview", House)}
-        {link("kit", Backpack)}
+        {link("kit", Backpack, "Readiness")}
         {link("library", BookOpen, "Guide")}
         {link("ask", Search, "Find")}
-        <div className="desktop-tools">{reviewer}</div>
+        <div className="desktop-tools">{link("trust", ShieldCheck)}{reviewer}</div>
         <Popover label={<><Ellipsis size={20} aria-hidden="true" />More</>} className="more" key={activeTab}>
+          {link("trust", ShieldCheck)}
           {reviewer}
           {signOut}
         </Popover>

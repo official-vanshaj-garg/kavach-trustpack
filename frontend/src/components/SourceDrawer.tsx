@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { BookOpen, ExternalLink, X } from "lucide-react";
+import { usePocket } from "./PocketNotes";
 import { PackFacts, Verified } from "./PackCard";
 import type { AskMode, Evidence, PackSummary, SignedDocument } from "../types/api";
 
@@ -9,6 +10,7 @@ interface SourceDrawerProps {
   evidence?: Evidence | null;
   packDocs?: { packId: number; version: number; documents: SignedDocument[] } | null;
   onClose: () => void;
+  onReviewed?: () => void;
 }
 
 export function safeHttpsUrl(raw: string | null): string | null {
@@ -30,7 +32,15 @@ export function safeHttpsUrl(raw: string | null): string | null {
   }
 }
 
-export function SourceDrawer({ evidence, packDocs, pack, mode, onClose }: SourceDrawerProps) {
+export function SourceDrawer({ evidence, packDocs, pack, mode, onClose, onReviewed }: SourceDrawerProps) {
+  const openNote = usePocket();
+  function noteLink(docId: string) {
+    if (!openNote || !bound) return null;
+    return <button type="button" className="link" onClick={() => {
+      onClose();
+      openNote({ packId: bound.id, version: bound.version, docId });
+    }}>Note this source</button>;
+  }
   const bound = pack && pack.id === (packDocs?.packId ?? evidence?.pack_id)
     && pack.version === (packDocs?.version ?? evidence?.version) ? pack : null;
   const isOpen = Boolean(evidence || packDocs);
@@ -54,7 +64,7 @@ export function SourceDrawer({ evidence, packDocs, pack, mode, onClose }: Source
       if (e.key === "Tab" && drawerRef.current) {
         const focusables = Array.from(
           drawerRef.current.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            'summary, a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
         );
         if (focusables.length === 0) {
@@ -104,6 +114,7 @@ export function SourceDrawer({ evidence, packDocs, pack, mode, onClose }: Source
               <h2>{evidence.title}</h2>
               <blockquote className="quote-box">{evidence.excerpt}</blockquote>
               <Source document={evidence} />
+              {noteLink(evidence.doc_id)}
               <dl className="facts">
                 <div><dt>Document</dt><dd>{evidence.doc_id}</dd></div>
                 <div><dt>Character range</dt><dd>[{evidence.start_offset}, {evidence.end_offset})</dd></div>
@@ -126,10 +137,18 @@ export function SourceDrawer({ evidence, packDocs, pack, mode, onClose }: Source
                   <h3>{doc.title}</h3>
                   <blockquote className="quote-box">{doc.text}</blockquote>
                   <Source document={doc} />
+                  <details className="digest">
+                    <summary>Document fingerprint · SHA-256</summary>
+                    <code>{doc.sha256}</code>
+                  </details>
+                  {noteLink(doc.doc_id)}
                 </article>
               ))}
             </section>
           )}
+          {onReviewed && bound && <button className="btn btn-primary" type="button" onClick={onReviewed}>
+            Mark v{bound.version} reviewed
+          </button>}
         </div>
       </div>
     </div>
