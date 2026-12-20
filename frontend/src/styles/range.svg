@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#92bce1"/><stop offset=".62" stop-color="#edf6fd"/>
+    </linearGradient>
+    <linearGradient id="rock" x2=".4" y2="1">
+      <stop stop-color="#345c88"/><stop offset="1" stop-color="#aecbe3"/>
+    </linearGradient>
+    <linearGradient id="valley" x2="0" y2="1">
+      <stop stop-color="#80a4c5"/><stop offset="1" stop-color="#e2effa"/>
+    </linearGradient>
+    <path id="pine" d="M0 0-4 14-2 13-7 22-4 21-10 31-6 30-12 40-7 39-15 52-2 49-1 57H1L2 49 14 52 8 40 12 41 6 29 10 31 4 20 7 22 2 13 4 14Z"/>
+    <g id="grove">
+      <use href="#pine" transform="translate(0 28) scale(.58)"/>
+      <use href="#pine" transform="translate(12 13) scale(.78)"/>
+      <use href="#pine" transform="translate(24 26) scale(.64)"/>
+      <use href="#pine" transform="translate(39 2) scale(1.1)"/>
+      <use href="#pine" transform="translate(53 32) scale(.6)"/>
+      <use href="#pine" transform="translate(62 11) scale(.92)"/>
+      <use href="#pine" transform="translate(78 23) scale(.8)"/>
+    </g>
+    <g id="forest">
+      <use href="#grove"/><use href="#grove" x="80" y="3"/>
+      <use href="#grove" transform="translate(255 0) scale(-1 1)"/>
+      <use href="#grove" x="251" y="6"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1000v440H0z"/>
+  <circle fill="#fff" opacity=".25" cx="388" cy="133" r="83"/>
+  <circle fill="#fff" opacity=".85" cx="388" cy="133" r="60"/>
+  <g fill="#fff" opacity=".52">
+    <path d="m-20 117 121-7 61 2 94-6 109 11-142-2-73 6zM661 113l82-2 66-8 47 1 55-5 101 9-95 1-137 7z"/>
+    <path d="M0 167 230 148 177 158 253 160 411 144 358 155 405 160 105 174zM805 60l144-11 51 2v5z"/>
+  </g>
+  <!-- Distant ice fields -->
+  <path fill="#b3cfe6" d="M0 203 76 169 113 186 179 145 217 174 236 162 279 204 315 183 357 193 376 176 402 189 424 180 522 228 624 183 713 151 740 166 833 119 866 151 898 141 941 168 1000 134V440H0Z"/>
+  <path fill="#f3faff" d="m74 207 105-62 38 29 19-12 43 42-43-31-20 27-21-23-13-11-8 13-3-14-24 24-29 7 12-9zM294 215l21-32 42 10 19-17 26 13 22-9 67 40-74-24-18 12-22-19-18 25-39-18zM742 172l91-53 33 32 32-10 43 27-40-16-12 16-20-7-22 22-14-48-39 49 13-33z"/>
+  <!-- Main ridge and shaded east faces -->
+  <path fill="url(#rock)" d="m94 325 71-78 19-5 29-29 19-3 37-46 24 17 17 26 31 14 29-7 27-30 23-7 28-31 22 11 26-18 22-31 26-6 27-28 15 2 23-27 19 26 14-1 28 38 21 18 21 31 27 11 23 28 45-21 21-23 13 2 29-31 10 14 24 6 19 31 21-2 29 18 16-20 21 10v231H94Z"/>
+  <path fill="#f5fbff" d="m105 319 60-72 19-5 29-29 19-3 37-46 17 12 24 31 31 14-22-3-28-20-16-2-7-17-9 31-22 15-9 28-20 5-24 29-20-8z"/>
+  <path fill="#cce3f4" d="m214 242 39-37-11 24-10 2-16 33-28 16 19-28-25 10zM272 197l12 19-4 13 25 24-28-12-16-19z"/>
+  <path fill="#fff" d="m286 276 55-55 29-7 27-30 23-7 28-31 22 11 26-18 22-31 26-6 27-28 15 2 23-27 19 26 14-1 28 38 21 18 21 31 27 11 23 28-39-19-60-57 17 27-29-18-19-33 7 30-23-39-6-3-18 36 4 13-10 14 2 11-22 19-33 16-51 56-57 16-53 38-42-31z"/>
+  <path fill="#b4d0e8" d="m448 146 20 25-5 25-20 20 9-30-13-9-38 43-35 12 37-40-18 8 13-15 22-8zM576 78l-26 44-21 9-41 48-19 4 34-42 17-28 11 2 14-9zM600 74l-17 44-29 36-14 1-28 34-22 8 39-52 28-17z"/>
+  <path fill="#678eb6" d="m609 49 8 37 15 14 10 34 21 19 10 33 22 8 15 33 61 37-55-20-31-30-26-13-14-39-21-17-11-39-14 13 7-36-21 16z"/>
+  <path fill="#35577f" d="m608 83-3 40 6 18-11 13 1 15-28 50 26-26-8 26-70 79 35-55-66 59 35-48 21-22 31-52-32 19 34-36 15-14-5-11zM627 110l19 29 19 49-16-13-8 6-25-34 12 7zM676 138l46 43 21 4 44 41-62-29-48-43 13 4z"/>
+  <path fill="#e4f1fc" d="m620 161-7 37-12 17-5 27-27 33 37-29 11-36 14-12zM667 197l12 24 21 10 10 22 32 19-10-23-23-20zM271 304l96-48 36-16 12-14 58-34-20 28-30 15-30 26-70 38z"/>
+  <path fill="#f5fbff" d="m704 275 58-75 45-21 21-23 13 2 29-31 10 14 24 6 19 31 21-2 29 18-50-7-19-16-15 11-18-24-5 24-18 16-2 22-30 26 6-26-58 65 20-46-52 22z"/>
+  <path fill="#6589ac" d="m843 165-21 24-10 24-52 33 18-23 24-15 5-18zM869 136l17 40 3 23 26 18-38-8-6-35-14 6z"/>
+  <!-- Atmospheric layers and tree line -->
+  <path fill="url(#valley)" d="m0 239 127-8 80 22 67-7 48 21 64 9 54-13 36 2 47-15 55 32 93 8 70-30 37-2 45-19 33 8 58-10 86-36v239H0Z"/>
+  <path fill="#eef7ff" opacity=".48" d="m20 280 176 24 168-21 96 8 245-10 84-11-218 32-89 3-151 22z"/>
+  <path fill="#6689ac" d="m0 241 131 46 78 7 113 30 54-8 94 32 91-4 134-35 64-7 137-55 104-18v211H0Z"/>
+  <g fill="#42678d">
+    <path d="m0 273 120 42 100 8 199 57 130-14 70 11 123-40 89-7 169-59v169H0Z"/>
+    <use href="#forest" transform="translate(699 339) rotate(-8) scale(.52)"/>
+    <use href="#forest" transform="translate(833 305) rotate(-16) scale(.61)"/>
+  </g>
+  <g fill="#25496e">
+    <path d="M0 304q122 31 244 43t272 53l156-21 86 8 100-20 142-45v118H0Z"/>
+    <use href="#forest" transform="translate(190 305) rotate(12) scale(.94)"/>
+    <use href="#forest" transform="translate(690 375) rotate(-7) scale(.61)"/>
+    <use href="#forest" transform="translate(825 348) rotate(-14) scale(.81)"/>
+  </g>
+  <g fill="#132d49">
+    <path d="M0 355q125-12 285 33t282 34l111-10 83 6 239-56v78H0Z"/>
+    <use href="#forest" transform="translate(0 287) rotate(8) scale(1.5)"/>
+    <use href="#forest" transform="translate(765 364) rotate(-12) scale(1.4)"/>
+    <use href="#grove" transform="translate(887 261) rotate(-4) scale(2.4)"/>
+  </g>
+</svg>

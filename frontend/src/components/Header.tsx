@@ -1,40 +1,61 @@
-import { LogOut, Shield, UserCheck } from "lucide-react";
+import { ChevronDown, ChevronRight, House, Server, UserRound } from "lucide-react";
 import type { HealthData, UserInfo } from "../types/api";
+import { ReadinessBadge } from "./StatusBadge";
+import { About, demoProfile } from "./Profile";
+import { Popover } from "./Popover";
+import { Brand } from "./ShieldLogo";
 
 interface HeaderProps {
   title: string;
+  onHome: () => void;
   user: UserInfo;
   health: HealthData | null;
-  loggingOut: boolean;
-  onLogout: () => void;
 }
 
-export function Header({ title, user, health, loggingOut, onLogout }: HeaderProps) {
+export function Header({ title, onHome, user, health }: HeaderProps) {
+  const profile = demoProfile(user);
+  const ready = health?.db && health.cedar_ready;
   return (
     <header className="topbar">
-      <h2 className="topbar-title">{title}</h2>
-      <div className="topbar-right">
-        {health && (
-          <span
-            className={`badge ${health.db && health.cedar_ready ? "badge-accepted" : "badge-review"}`}
-          >
-            <Shield size={14} aria-hidden="true" />
-            {health.db && health.cedar_ready ? "Runtime Ready" : "Degraded"}
-          </span>
+      <div className="location">
+        {title === "Home" ? <><House size={18} aria-hidden="true" />Home</> : (
+          <>
+            <button className="link" type="button" onClick={onHome} aria-label="Back to Home">
+              <House size={17} aria-hidden="true" />Home
+            </button>
+            <ChevronRight size={16} aria-hidden="true" />{title}
+          </>
         )}
-        <span className="badge badge-neutral">
-          <UserCheck size={14} aria-hidden="true" />
-          {user.id} · {user.role}
-        </span>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={onLogout}
-          disabled={loggingOut}
-        >
-          <LogOut size={15} aria-hidden="true" />
-          {loggingOut ? "Signing out..." : "Sign out"}
-        </button>
+      </div>
+      <Brand />
+      <div className="topbar-right">
+        <Popover className={ready ? "services ready" : "services"} label={
+          <><Server size={16} aria-hidden="true" />
+            <span>{ready ? "Local services ready" : health ? "Service issue" : "Local services"}</span>
+            <ChevronDown size={14} aria-hidden="true" /></>
+        }>
+          <strong>Local services</strong>
+          {health ? (
+            <>
+              <ReadinessBadge ready={health.db} label="Database" />
+              <ReadinessBadge ready={health.cedar_ready} label="AWS Cedar" />
+              <ReadinessBadge ready={health.ai_ready} label="Local AI" />
+              <small>KAVACH {health.version} · Last checked on Home</small>
+            </>
+          ) : <p>Refresh Home to check local services.</p>}
+        </Popover>
+        <Popover className="profile" name={`Account · ${profile?.name ?? user.id} · ${user.role}`} label={
+          <>
+            <span className="avatar" aria-hidden="true">{profile ? profile.name[0] : <UserRound size={18} />}</span>
+            <span className="identity">{profile?.name ?? user.id}<small>{user.role}{profile && " · Demo"}</small></span>
+            <ChevronDown size={16} aria-hidden="true" />
+          </>
+        }>
+          <strong>{profile ? `${profile.name} · Fictional demo profile` : "Local account"}</strong>
+          {profile && <code>{profile.code}</code>}
+          <span>{user.id} · {user.role}</span>
+          <About />
+        </Popover>
       </div>
     </header>
   );

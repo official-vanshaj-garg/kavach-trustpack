@@ -1,15 +1,22 @@
-# KAVACH TrustPack
+# KAVACH — Field Companion
 
 > **When connectivity disappears, trust shouldn't.**
 
-KAVACH TrustPack is an offline-first, single-laptop knowledge workspace built for **AWS Winter Hacks 2026**. A reviewer imports digitally signed winter-preparedness packages. KAVACH rejects altered, untrusted, expired or older versions, and a reader can search the current guidance they are allowed to see, with exact cited passages. **AWS Cedar** decides every protected action on the backend.
+KAVACH is a winter preparedness companion for one laptop, built for **AWS Winter Hacks 2026**. Reviewers install digitally signed knowledge packages called TrustPacks. KAVACH rejects altered, untrusted, expired or older versions, and a reader can search the current guidance they are allowed to see, with exact cited passages. **AWS Cedar** decides every protected action on the backend.
 
 > [!NOTE]
-> Independent student prototype, inspired by the welfare of people serving away from home in winter. It is **not** an official or military application. It uses only adapted public guidance and clearly labelled fictional content. A signature identifies the demo publisher; it does not prove factual accuracy or government endorsement. This is a reference aid, not a live warning or medical service.
+> The Indian Air Force’s public [iDEX DISC 9 smartphone security challenge, problem 12](https://idex.gov.in//challenges-cpt/241) inspired this independent student prototype. Its scope is access to winter guidance on a local computer. It carries no official endorsement and makes no claim to meet the full challenge. A signature establishes provenance and integrity. Factual accuracy, live warnings and medical advice are outside that guarantee.
+
+## Using Field Companion
+
+- **Home** shows current authorized collections. Open the account menu for your local role and fictional demo profile. Atlas and Falcon are display names only. AWS Cedar evaluates the real account.
+- **Field Guide** opens a knowledge passport with publisher, version, access, expiry and signed documents. **Find Guidance** returns source passages. Choose **Inspect source** to see the evidence receipt and citation offsets.
+- **My Kit** reads the fictional practice checklist from the authorized winter v1 or v2 TrustPack. Checkbox progress lives in memory and clears on sign-out, reload or a checklist change. Unrecognized formats link back to Field Guide.
+- **Manage Updates** and **Activity History** are reviewer tools. At phone width, open **More** for these tools and sign-out. The responsive view runs in the local browser. There is no Android deployment or LAN listener.
 
 ## What works today
 
-Verified on the integration branch (`feat/i6-integration`); see [results](docs/results.md).
+The [integration results](docs/results.md) document the earlier TrustPack release. The frontend here uses the same backend contracts.
 
 | Capability | How |
 | --- | --- |
@@ -22,8 +29,8 @@ Verified on the integration branch (`feat/i6-integration`); see [results](docs/r
 
 **Honest limits.**
 - **AI is source-only.** Ask returns the cited source passages (`mode: "sources"`), not generated text. Local Gemma selection via Ollama exists in `local_ai.py` but is disabled by default, and no offline model run was verified for this release.
-- **Frontend.** The React UI is built in CI (`npm ci && npm run build`) and was clicked through end to end against this backend (see results). Build it locally with Node 22 before running.
-- **Platform testing.** Tested on macOS arm64. Windows was verified for the Cedar installer and earlier branches only.
+- **Frontend.** Build the bundled interface locally before launch. Use Node 22 as in CI. Icons and the original mountain illustration are local assets.
+- **Platform testing.** The integrated backend was exercised on macOS and Windows. The Field Companion UI was exercised in Chrome on Windows at 1280×720 and 390×844. A disconnected run on the recording laptop remains unverified.
 
 ## Quick start
 
@@ -59,14 +66,16 @@ Open **http://127.0.0.1:8000** (use exactly this address; `localhost` is rejecte
 
 ## Demo walkthrough
 
-These are the expected outcomes, all observed through the live API (see [results](docs/results.md)):
+Use one set of signed files for the walkthrough. Regenerating a version changes its timestamps and can cause a version conflict.
 
 1. **Reviewer** imports `winter-public-v1.kavach`, then `winter-public-v2.kavach` → 201, all six checks passed. v2 is current.
 2. Import `tampered-v3.kavach` → 422 `BAD_SIGNATURE`. v2 stays current. Replaying v1 → 409 `VERSION_ROLLBACK`.
 3. Import `reviewer-training-v1.kavach` (reviewer-only, contains marker `KAVACHFROSTCANARY42`).
-4. Ask "What spare item is in the winter kit?" → cited v2 passages.
-5. **Reader** tries to import → 403 `POLICY_DENIED` from real Cedar. The reader sees only the public pack; searching `KAVACHFROSTCANARY42` returns nothing; the audit page is denied.
+4. In **Find Guidance**, ask “Which item was added to the fictional v2 checklist?” and inspect the passage about the spare torch battery.
+5. **Reader** import through the HTTP integration test → 403 `POLICY_DENIED` from real Cedar. The reader sees only the public pack; searching `KAVACHFROSTCANARY42` returns nothing; the audit page is denied.
 6. Restart the server → packs persist, old sessions are rejected.
+
+For offline proof, complete setup first. On the recording laptop, disconnect internet interfaces, restart the server, open the exact loopback address and repeat the walkthrough with local files. External source links need connectivity. The local service indicator reports database and Cedar checks only.
 
 ## AWS Cedar integration
 
@@ -86,7 +95,7 @@ The policies are in [`backend/policies/policy.cedar`](backend/policies/policy.ce
 .venv/bin/python -m pytest backend/tests -q
 ```
 
-The suite has 425 backend tests, including real-Cedar, real-SQLite, signed-package and end-to-end HTTP tests; the Cedar tests fail rather than skip if the CLI is missing. Frontend: `cd frontend && npm test` (15 tests). Both run in GitHub Actions (`.github/workflows/release-check.yml`).
+The Windows run passed 432 backend tests with real Cedar, SQLite and signed packages. In `frontend/`, run `npm ci`, `npm run typecheck`, `npm test` (21 tests) and `npm run build`. GitHub Actions runs both suites in [release-check](.github/workflows/release-check.yml).
 
 ## Architecture
 
@@ -102,7 +111,7 @@ A local OS administrator can change the database, clock, policies or binaries. A
 - **Jaineesh Patel (Developer B):** shared models and config, AWS Cedar policies and adapter, Cedar installer, I6 protected API integration.
 - **Nish:** SQLite storage, TrustPack verification, audit, publisher tooling and the React frontend.
 
-AI coding assistants were used during development, including GitHub Copilot. All changes were reviewed by the team and verified by running the tests and commands shown in this repository.
+The team used GitHub Copilot, ChatGPT, Codex and Antigravity for development and review. The app runs independently of these tools.
 
 ## Licence
 

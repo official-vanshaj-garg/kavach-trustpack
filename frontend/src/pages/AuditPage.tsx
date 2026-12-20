@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronRight, RefreshCw } from "lucide-react";
+import { CheckCircle2, ChevronRight, RefreshCw, XCircle } from "lucide-react";
 import { listAudit } from "../api/audit";
 import { ApiError, StaleSessionError } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
 import { LoadingState } from "../components/LoadingState";
+import { formatDate } from "../components/PackCard";
 import type { AuditEvent } from "../types/api";
+
+const actions: Record<string, string> = {
+  ImportPack: "Install update",
+  ListPacks: "List collections",
+  ViewPack: "Read collection",
+  QueryPack: "Find passages",
+  ViewAudit: "Read activity",
+};
 
 export function AuditPage() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
@@ -45,75 +54,55 @@ export function AuditPage() {
   }, [loadPage]);
 
   return (
-    <div>
+    <div className="page">
       <div className="page-header">
         <div>
-          <h1>Security Audit Log</h1>
-          <p>
-            Reviewer-only local event log (local SQLite records; not tamper-proof against local OS admin access).
-          </p>
+          <h1>Activity History</h1>
+          <p>Review local update and access decisions. Open an event for technical details.</p>
         </div>
         <button type="button" className="btn btn-secondary" onClick={() => void loadPage()} disabled={loading}>
-          <RefreshCw size={16} aria-hidden="true" />
-          Refresh
+          <RefreshCw size={16} aria-hidden="true" />Refresh
         </button>
       </div>
-
-      {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
-
-      <section className="card">
-        {loading ? (
-          <LoadingState message="Loading audit events..." />
-        ) : events.length === 0 ? (
-          <EmptyState message="No audit events recorded yet." />
-        ) : (
-          <>
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Time (UTC)</th>
-                    <th>Action</th>
-                    <th>Outcome</th>
-                    <th>Reason</th>
-                    <th>Package</th>
-                    <th>Policy ID</th>
-                    <th>Request ID</th>
-                    <th>Detail</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {events.map((ev) => (
-                    <tr key={ev.id}>
-                      <td>{ev.occurred_at}</td>
-                      <td>{ev.action}</td>
-                      <td>
-                        <span className={`badge ${ev.outcome === "accepted" ? "badge-accepted" : "badge-rejected"}`}>
-                          {ev.outcome}
-                        </span>
-                      </td>
-                      <td><code>{ev.reason_code}</code></td>
-                      <td>{ev.pack_ref ?? "—"}</td>
-                      <td>{ev.policy_id ?? "—"}</td>
-                      <td><code>{ev.request_id}</code></td>
-                      <td>{ev.safe_detail}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {nextCursor !== null && (
-              <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
-                <button type="button" className="btn btn-secondary" onClick={() => void loadPage(nextCursor)}>
-                  Older events
-                  <ChevronRight size={16} aria-hidden="true" />
-                </button>
-              </div>
-            )}
-          </>
-        )}
-      </section>
+      {error && <ErrorState {...error} />}
+      {!error && (
+        <section className="card history" aria-label="Recorded events">
+          {loading ? <LoadingState message="Loading activity…" /> : events.length === 0 ? (
+            <EmptyState message="No events recorded yet." />
+          ) : (
+            <>
+              {events.map(ev => {
+                const success = ev.outcome === "accepted";
+                const OutcomeIcon = success ? CheckCircle2 : XCircle;
+                return (
+                  <details className="event" key={ev.id}>
+                    <summary>
+                      <span className={`badge ${success ? "badge-accepted" : "badge-rejected"}`}>
+                        <OutcomeIcon size={15} aria-hidden="true" />{ev.outcome}
+                      </span>
+                      <span className="event-action"><strong>{actions[ev.action] ?? ev.action}</strong>
+                        <small>{ev.safe_detail || ev.reason_code}</small>
+                      </span>
+                      <time dateTime={ev.occurred_at}>{formatDate(ev.occurred_at, true)} UTC</time>
+                      <ChevronRight size={18} aria-hidden="true" />
+                    </summary>
+                    <dl className="facts">
+                      {[
+                        ["Reason", ev.reason_code], ["Action", ev.action], ["Package", ev.pack_ref],
+                        ["Account", ev.user_id], ["Cedar policy ID", ev.policy_id], ["Request ID", ev.request_id],
+                        ["Recorded at", ev.occurred_at],
+                      ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd><code>{value ?? "—"}</code></dd></div>)}
+                    </dl>
+                  </details>
+                );
+              })}
+              {nextCursor !== null && <button type="button" className="btn btn-secondary" onClick={() => void loadPage(nextCursor)}>
+                Older events <ChevronRight size={16} aria-hidden="true" />
+              </button>}
+            </>
+          )}
+        </section>
+      )}
     </div>
   );
 }

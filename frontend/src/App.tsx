@@ -3,22 +3,15 @@ import { fetchMe, logout } from "./api/auth";
 import { ApiError, setUnauthorizedHandler, StaleSessionError } from "./api/client";
 import { AppShell } from "./components/AppShell";
 import { LoadingState } from "./components/LoadingState";
-import type { WorkspaceTab } from "./components/Sidebar";
+import { titles, type WorkspaceTab } from "./components/Sidebar";
 import { AskPage } from "./pages/AskPage";
 import { AuditPage } from "./pages/AuditPage";
 import { ImportPage } from "./pages/ImportPage";
+import { KitPage, type KitProgress } from "./pages/KitPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SignInPage } from "./pages/SignInPage";
 import type { HealthData, UserInfo } from "./types/api";
-
-const PAGE_TITLES: Record<WorkspaceTab, string> = {
-  overview: "Overview",
-  library: "Knowledge Library",
-  ask: "Ask KAVACH",
-  import: "Import TrustPack",
-  audit: "Security Audit Log",
-};
 
 export function App() {
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -28,9 +21,11 @@ export function App() {
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [tab, setTab] = useState<WorkspaceTab>("overview");
+  const [kit, setKit] = useState<KitProgress | null>(null);
 
   const clearProtectedState = useCallback(() => {
     setUser(null);
+    setKit(null);
     setHealth(null);
     setLogoutError(null);
     setTab("overview");
@@ -46,13 +41,20 @@ export function App() {
       if (!event.persisted) {
         return;
       }
+      clearProtectedState();
+      setCheckingSession(true);
       fetchMe()
         .then((res) => setUser(res.user))
-        .catch(() => clearProtectedState());
+        .catch(() => clearProtectedState())
+        .finally(() => setCheckingSession(false));
     }
     window.addEventListener("pageshow", handlePageShow);
     return () => window.removeEventListener("pageshow", handlePageShow);
   }, [clearProtectedState]);
+
+  useEffect(() => {
+    document.documentElement.scrollTop = 0;
+  }, [tab, user]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -128,7 +130,7 @@ export function App() {
     <AppShell
       user={user}
       activeTab={effectiveTab}
-      pageTitle={PAGE_TITLES[effectiveTab]}
+      pageTitle={titles[effectiveTab]}
       health={health}
       logoutError={logoutError}
       loggingOut={loggingOut}
@@ -138,10 +140,13 @@ export function App() {
       }}
       onLogout={() => void handleLogout()}
     >
-      {/* Key by user.id so switching roles never retains prior component state */}
-      <div key={user.id}>
+      {/* Discard the mounted view when account or role changes. */}
+      <div key={`${user.id}:${user.role}`}>
         {effectiveTab === "overview" && (
           <OverviewPage user={user} onHealthUpdate={setHealth} onNavigate={setTab} />
+        )}
+        {effectiveTab === "kit" && (
+          <KitPage progress={kit} onProgress={setKit} onGuide={() => setTab("library")} />
         )}
         {effectiveTab === "library" && <LibraryPage />}
         {effectiveTab === "ask" && <AskPage health={health} />}

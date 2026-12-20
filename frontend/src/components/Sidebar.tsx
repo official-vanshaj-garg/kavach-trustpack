@@ -1,80 +1,67 @@
-import { BookOpen, ClipboardList, FileUp, Home, MessageSquare } from "lucide-react";
+import { Backpack, BookOpen, Ellipsis, History, House, LogOut, Search, UploadCloud } from "lucide-react";
 import type { UserInfo } from "../types/api";
-import { ShieldLogo } from "./ShieldLogo";
+import { Brand } from "./ShieldLogo";
+import { Popover } from "./Popover";
 
-export type WorkspaceTab = "overview" | "library" | "ask" | "import" | "audit";
+export const titles = {
+  overview: "Home",
+  kit: "My Kit",
+  library: "Field Guide",
+  ask: "Find Guidance",
+  import: "Manage Updates",
+  audit: "Activity History",
+};
+export type WorkspaceTab = keyof typeof titles;
 
 interface SidebarProps {
   user: UserInfo;
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
+  onLogout: () => void;
+  loggingOut: boolean;
 }
 
-export function Sidebar({ user, activeTab, onSelectTab }: SidebarProps) {
+export function Sidebar({ user, activeTab, onSelectTab, onLogout, loggingOut }: SidebarProps) {
+  function link(tab: WorkspaceTab, Icon: typeof House, compact?: string) {
+    return (
+      <button type="button" className="nav-item" aria-label={titles[tab]}
+        aria-current={activeTab === tab ? "page" : undefined} onClick={() => onSelectTab(tab)}>
+        <Icon size={20} aria-hidden="true" />
+        <span className={compact ? "wide-label" : undefined}>{titles[tab]}</span>
+        {compact && <span className="compact-label">{compact}</span>}
+      </button>
+    );
+  }
+
+  const reviewer = user.role === "reviewer" && (
+    <>
+      <div className="nav-group">Reviewer tools</div>
+      {link("import", UploadCloud)}
+      {link("audit", History)}
+    </>
+  );
+  const signOut = (
+    <button type="button" className="nav-item" onClick={onLogout} disabled={loggingOut}>
+      <LogOut size={19} aria-hidden="true" />{loggingOut ? "Signing out…" : "Sign out"}
+    </button>
+  );
+
   return (
-    <aside className="sidebar" aria-label="Workspace navigation">
-      <div>
-        <div className="sidebar-brand">
-          <ShieldLogo />
-          <div>
-            <p className="brand-title">KAVACH TrustPack</p>
-            <p className="brand-tagline">When connectivity disappears, trust shouldn&apos;t.</p>
-          </div>
-        </div>
-
-        <nav className="sidebar-nav" aria-label="Primary sections">
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "overview" ? "active" : ""}`}
-            onClick={() => onSelectTab("overview")}
-          >
-            <Home size={17} aria-hidden="true" />
-            Overview
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "library" ? "active" : ""}`}
-            onClick={() => onSelectTab("library")}
-          >
-            <BookOpen size={17} aria-hidden="true" />
-            Library
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "ask" ? "active" : ""}`}
-            onClick={() => onSelectTab("ask")}
-          >
-            <MessageSquare size={17} aria-hidden="true" />
-            Ask KAVACH
-          </button>
-
-          {user.role === "reviewer" && (
-            <>
-              <div className="sidebar-section-label">Reviewer Tools</div>
-              <button
-                type="button"
-                className={`nav-item ${activeTab === "import" ? "active" : ""}`}
-                onClick={() => onSelectTab("import")}
-              >
-                <FileUp size={17} aria-hidden="true" />
-                Import TrustPack
-              </button>
-              <button
-                type="button"
-                className={`nav-item ${activeTab === "audit" ? "active" : ""}`}
-                onClick={() => onSelectTab("audit")}
-              >
-                <ClipboardList size={17} aria-hidden="true" />
-                Audit Log
-              </button>
-            </>
-          )}
-        </nav>
-      </div>
-
-      <div className="sidebar-footer">
-        Offline-first prototype · AWS Cedar enforced on backend · Public &amp; fictional data only
-      </div>
+    <aside className="sidebar">
+      <Brand />
+      <nav aria-label="Primary sections">
+        <div className="nav-group">Workspace</div>
+        {link("overview", House)}
+        {link("kit", Backpack)}
+        {link("library", BookOpen, "Guide")}
+        {link("ask", Search, "Find")}
+        <div className="desktop-tools">{reviewer}</div>
+        <Popover label={<><Ellipsis size={20} aria-hidden="true" />More</>} className="more" key={activeTab}>
+          {reviewer}
+          {signOut}
+        </Popover>
+      </nav>
+      <div className="sidebar-base">{signOut}</div>
     </aside>
   );
 }

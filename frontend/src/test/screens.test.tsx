@@ -85,7 +85,9 @@ describe("P0 screens and security UI guarantees", () => {
     fireEvent.change(input, { target: { files: [badFile] } });
     await screen.findByText(/tampered-v3\.kavach/);
 
-    fireEvent.click(screen.getByRole("button", { name: /Verify and import/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Verify and install/i }));
+    await screen.findByText("Update rejected");
+    fireEvent.click(screen.getByText("Technical details"));
     await screen.findByText(/BAD_SIGNATURE:/);
     expect(screen.getAllByText("Not evaluated").length).toBe(5);
     expect(screen.getByText(/active knowledge corpus remains unchanged/i)).toBeInTheDocument();
@@ -96,7 +98,9 @@ describe("P0 screens and security UI guarantees", () => {
 
     const goodFile = new File(["{}"], "winter-public-v2.kavach", { type: "application/json" });
     fireEvent.change(input, { target: { files: [goodFile] } });
-    fireEvent.click(screen.getByRole("button", { name: /Verify and import/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Verify and install/i }));
+    await screen.findByText("Update installed");
+    fireEvent.click(screen.getByText("Technical details"));
     await screen.findByText(/ACCEPTED:/);
     expect(screen.getAllByText("Passed").length).toBe(6);
   });
@@ -300,7 +304,9 @@ describe("P0 screens and security UI guarantees", () => {
       );
 
     render(<AuditPage />);
+    fireEvent.click(await screen.findByText("Install update"));
     await screen.findByText("demo-publisher:winter-public:2");
+    expect(screen.getByText("req-10")).toBeVisible();
     expect(screen.getByText("workspace-reviewer")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Older events/i }));

@@ -33,7 +33,7 @@ describe("Authentication and role navigation", () => {
     });
 
     render(<App />);
-    await screen.findByRole("heading", { name: "KAVACH TrustPack" });
+    await screen.findByRole("heading", { name: "Sign in to KAVACH" });
 
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "demo-reader" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "bad" } });
@@ -68,11 +68,13 @@ describe("Authentication and role navigation", () => {
     });
 
     render(<App />);
+    fireEvent.click(await screen.findByText("Falcon"));
     await screen.findByText(/reader-01 · reader/);
-    expect(screen.queryByRole("button", { name: /Import TrustPack/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Audit Log/i })).not.toBeInTheDocument();
+    expect(screen.getByText("KAV-DEMO-017")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Manage Updates/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Activity History/i })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Sign out/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
     });
@@ -113,8 +115,10 @@ describe("Authentication and role navigation", () => {
     });
 
     render(<App />);
+    fireEvent.click(await screen.findByText("Atlas"));
     await screen.findByText(/reviewer-01 · reviewer/);
-    fireEvent.click(screen.getByRole("button", { name: /Sign out/i }));
+    expect(screen.getByText("KAV-DEMO-001")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await screen.findByText(/LOGOUT_FAILED/);
     expect(screen.getByText(/reviewer-01 · reviewer/)).toBeInTheDocument();
   });

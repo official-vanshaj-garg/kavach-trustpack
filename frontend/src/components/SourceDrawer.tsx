@@ -1,8 +1,11 @@
 import { useEffect, useRef } from "react";
 import { BookOpen, ExternalLink, X } from "lucide-react";
-import type { Evidence, SignedDocument } from "../types/api";
+import { PackFacts, Verified } from "./PackCard";
+import type { AskMode, Evidence, PackSummary, SignedDocument } from "../types/api";
 
 interface SourceDrawerProps {
+  pack?: PackSummary;
+  mode?: AskMode;
   evidence?: Evidence | null;
   packDocs?: { packId: number; version: number; documents: SignedDocument[] } | null;
   onClose: () => void;
@@ -27,7 +30,9 @@ export function safeHttpsUrl(raw: string | null): string | null {
   }
 }
 
-export function SourceDrawer({ evidence, packDocs, onClose }: SourceDrawerProps) {
+export function SourceDrawer({ evidence, packDocs, pack, mode, onClose }: SourceDrawerProps) {
+  const bound = pack && pack.id === (packDocs?.packId ?? evidence?.pack_id)
+    && pack.version === (packDocs?.version ?? evidence?.version) ? pack : null;
   const isOpen = Boolean(evidence || packDocs);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -79,87 +84,67 @@ export function SourceDrawer({ evidence, packDocs, onClose }: SourceDrawerProps)
     return null;
   }
 
-  const evidenceUrl = evidence ? safeHttpsUrl(evidence.source_url) : null;
-
   return (
-    <div
-      className="drawer-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Verified source details"
-    >
+    <div className="drawer-backdrop" role="dialog" aria-modal="true" aria-label="Verified source details"
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="drawer" ref={drawerRef}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-          <h2 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
-            <BookOpen size={20} aria-hidden="true" />
-            {evidence
-              ? `Citation ${evidence.citation_id}`
-              : `Pack #${packDocs?.packId} (v${packDocs?.version})`}
-          </h2>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            className="btn btn-secondary"
-            onClick={onClose}
-            aria-label="Close source drawer"
-          >
-            <X size={16} aria-hidden="true" />
-            Close
+        <div className="spread drawer-title">
+          <div className="eyebrow"><BookOpen size={17} />{evidence ? "Evidence receipt" : "Knowledge passport"}</div>
+          <button ref={closeBtnRef} type="button" className="btn-icon" onClick={onClose} aria-label="Close source drawer">
+            <X size={20} aria-hidden="true" />
           </button>
         </div>
-
-        {evidence && (
-          <div>
-            <p className="meta-row">
-              <span>Document: {evidence.doc_id}</span>
-              <span>Version: v{evidence.version}</span>
-              <span>Section: {evidence.source_section}</span>
-            </p>
-            <h3>{evidence.title}</h3>
-            <p style={{ fontSize: 14, color: "var(--muted)" }}>
-              Source: {evidence.source_name}
-            </p>
-            <div className="quote-box">{evidence.excerpt}</div>
-            {evidenceUrl && (
-              <p style={{ fontSize: 13, color: "var(--muted)" }}>
-                External source (requires internet):{" "}
-                <a href={evidenceUrl} target="_blank" rel="noopener noreferrer">
-                  {evidenceUrl} <ExternalLink size={12} aria-hidden="true" />
-                </a>
-              </p>
-            )}
+        <div className="drawer-body">
+          {evidence && (
+            <article>
+              <div className="spread">
+                <span className="badge badge-accepted">Citation {evidence.citation_id}</span>
+                <span className="sub">{mode === "sources" ? "Sources only" : mode === "ai" ? "AI-selected excerpts" : "Search result"}</span>
+              </div>
+              <h2>{evidence.title}</h2>
+              <blockquote className="quote-box">{evidence.excerpt}</blockquote>
+              <Source document={evidence} />
+              <dl className="facts">
+                <div><dt>Document</dt><dd>{evidence.doc_id}</dd></div>
+                <div><dt>Character range</dt><dd>[{evidence.start_offset}, {evidence.end_offset})</dd></div>
+              </dl>
+            </article>
+          )}
+          <div className="passport">
+            <div className="spread">
+              <strong>TrustPack #{packDocs?.packId ?? evidence?.pack_id} · v{packDocs?.version ?? evidence?.version}</strong>
+              <Verified />
+            </div>
+            {bound && <><h2>{bound.title}</h2><PackFacts pack={bound} /></>}
+            <p className="sub">Verification confirms the publisher and integrity of this signed version. It cannot establish factual accuracy.</p>
           </div>
-        )}
-
-        {packDocs && (
-          <div style={{ display: "grid", gap: 16 }}>
-            {packDocs.documents.map((doc) => {
-              const docUrl = safeHttpsUrl(doc.source_url);
-              return (
-                <article key={doc.doc_id} className="card" style={{ marginBottom: 0 }}>
-                  <div className="meta-row" style={{ marginBottom: 6 }}>
-                    <span>{doc.doc_id}</span>
-                    <span>{doc.source_section}</span>
-                  </div>
-                  <h3 style={{ marginBottom: 4 }}>{doc.title}</h3>
-                  <p style={{ fontSize: 13, color: "var(--muted)", marginTop: 0 }}>
-                    {doc.source_name}
-                  </p>
-                  <div className="quote-box">{doc.text}</div>
-                  {docUrl && (
-                    <p style={{ fontSize: 12, color: "var(--muted)", marginBottom: 0 }}>
-                      External source (requires internet):{" "}
-                      <a href={docUrl} target="_blank" rel="noopener noreferrer">
-                        {docUrl} <ExternalLink size={12} aria-hidden="true" />
-                      </a>
-                    </p>
-                  )}
+          {packDocs && (
+            <section className="documents">
+              <h2>Document details</h2>
+              {packDocs.documents.map(doc => (
+                <article key={doc.doc_id}>
+                  <h3>{doc.title}</h3>
+                  <blockquote className="quote-box">{doc.text}</blockquote>
+                  <Source document={doc} />
                 </article>
-              );
-            })}
-          </div>
-        )}
+              ))}
+            </section>
+          )}
+        </div>
       </div>
+    </div>
+  );
+}
+
+function Source({ document }: { document: Evidence | SignedDocument }) {
+  const url = safeHttpsUrl(document.source_url);
+  return (
+    <div className="source">
+      <strong>{document.source_name}</strong>
+      <p>{document.source_section}</p>
+      {url && <a href={url} target="_blank" rel="noopener noreferrer">
+        External source · requires internet <ExternalLink size={13} aria-hidden="true" />
+      </a>}
     </div>
   );
 }
