@@ -161,12 +161,28 @@ def test_missing_binary_fails_closed(cedar_bin_value):
         authz.validate()
 
 
-def test_real_engine_timeout_fails_closed(cedar_bin, tmp_path, monkeypatch):
-    # The real binary cannot start and answer within 1 ms on any platform.
+def test_real_subprocess_timeout_fails_closed(tmp_path, monkeypatch):
+    # A real child that sleeps far past the adapter timeout makes the timeout
+    # deterministic (a 1 ms limit on the real Cedar binary was hardware-dependent).
+    real_run = subprocess.run
+    started = []
+
+    def slow_engine(argv, **kwargs):
+        assert kwargs["shell"] is False and kwargs["timeout"] == 0.5
+        started.append(argv[1])
+        # Keep the adapter's capture files, cwd and timeout; inherit env so the
+        # interpreter can start on Windows.
+        kwargs["env"] = dict(os.environ)
+        return real_run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    monkeypatch.setattr(cedar_module.subprocess, "run", slow_engine)
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
-    authz = CedarAuthorizer(cedar_bin, POLICY, SCHEMA, timeout=0.001)
+    authz = CedarAuthorizer(sys.executable, POLICY, SCHEMA, timeout=0.5)
     with pytest.raises(CedarError, match="timed out"):
         authz.authorize(REVIEWER, Action.IMPORT_PACK, WS)
+    with pytest.raises(CedarError, match="timed out"):
+        authz.validate()
+    assert started == ["authorize", "validate"]
     assert list(tmp_path.iterdir()) == []
 
 
