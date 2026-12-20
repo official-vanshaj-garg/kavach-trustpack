@@ -1,4 +1,5 @@
 import type { ApiErrorPayload } from "../types/api";
+import { isChecksMap, isPlainRecord } from "./validators";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -63,10 +64,6 @@ export interface RequestOptions {
   notifyOn401?: boolean;
   allowEmpty204?: boolean;
   validateData?: (data: unknown) => boolean;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -226,7 +223,7 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
     throw new StaleSessionError();
   }
 
-  if (!isPlainObject(parsedUnknown) || typeof parsedUnknown.request_id !== "string") {
+  if (!isPlainRecord(parsedUnknown) || typeof parsedUnknown.request_id !== "string") {
     throw new ApiError(
       response.status,
       "INVALID_RESPONSE",
@@ -238,15 +235,21 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
   const errObj = parsedUnknown.error;
 
   if (!response.ok || errObj !== undefined) {
-    if (isPlainObject(errObj) && typeof errObj.code === "string" && typeof errObj.message === "string") {
+    if (isPlainRecord(errObj) && typeof errObj.code === "string" && typeof errObj.message === "string") {
+      if (errObj.checks !== undefined && !isChecksMap(errObj.checks)) {
+        throw new ApiError(
+          response.status,
+          "INVALID_RESPONSE",
+          "Malformed verification checks in error envelope.",
+          requestId,
+        );
+      }
       throw new ApiError(
         response.status,
         errObj.code,
         errObj.message,
         requestId,
-        isPlainObject(errObj.checks)
-          ? (errObj.checks as ApiErrorPayload["checks"])
-          : undefined,
+        errObj.checks as ApiErrorPayload["checks"],
       );
     }
     throw new ApiError(

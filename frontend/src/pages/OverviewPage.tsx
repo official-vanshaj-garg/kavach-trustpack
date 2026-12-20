@@ -28,6 +28,10 @@ export function OverviewPage({ user, onHealthUpdate, onNavigate }: OverviewPageP
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
+    setHealth(null);
+    onHealthUpdate(null);
+    setPacks(null);
+    setRecentAudit(null);
     setHealthErr(null);
     setPacksErr(null);
 

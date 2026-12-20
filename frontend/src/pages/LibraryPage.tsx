@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { ApiError, StaleSessionError } from "../api/client";
 import { getPackDocuments, listPacks } from "../api/packs";
@@ -21,42 +21,80 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<{ code: string; message: string; requestId?: string | null } | null>(null);
+
+  const listAbortRef = useRef<AbortController | null>(null);
+  const listSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchSeqRef = useRef(0);
   const docAbortRef = useRef<AbortController | null>(null);
   const docSeqRef = useRef(0);
 
-  useEffect(() => {
+  const refreshAuthorizedPacks = useCallback(async () => {
+    listAbortRef.current?.abort();
     const controller = new AbortController();
+    listAbortRef.current = controller;
+    const seq = ++listSeqRef.current;
+
     setLoading(true);
-    setError(null);
-    listPacks(controller.signal)
-      .then((res) => setPacks(res.packs))
-      .catch((err) => {
-        if (controller.signal.aborted || err instanceof StaleSessionError) {
-          return;
-        }
-        setPacks([]);
-        setError(
-          err instanceof ApiError
-            ? { code: err.code, message: err.message, requestId: err.requestId }
-            : { code: "LOAD_FAILED", message: "Failed to load authorized packages." },
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      });
+    try {
+      const res = await listPacks(controller.signal);
+      if (seq !== listSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      setPacks(res.packs);
+      setSelectedPackId((prev) =>
+        prev && !res.packs.some((p) => String(p.id) === prev) ? "" : prev,
+      );
+    } catch (err) {
+      if (seq !== listSeqRef.current || controller.signal.aborted || err instanceof StaleSessionError) {
+        return;
+      }
+      setPacks([]);
+      setError((prev) =>
+        prev ??
+        (err instanceof ApiError
+          ? { code: err.code, message: err.message, requestId: err.requestId }
+          : { code: "LOAD_FAILED", message: "Failed to load authorized packages." }),
+      );
+    } finally {
+      if (seq === listSeqRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthorizedPacks();
     return () => {
-      controller.abort();
+      listAbortRef.current?.abort();
+      searchAbortRef.current?.abort();
       docAbortRef.current?.abort();
     };
-  }, []);
+  }, [refreshAuthorizedPacks]);
+
+  function clearStaleProtectedState() {
+    searchAbortRef.current?.abort();
+    docAbortRef.current?.abort();
+    searchSeqRef.current += 1;
+    docSeqRef.current += 1;
+    setSearching(false);
+    setHits(null);
+    setSelectedEvidence(null);
+    setPackDocs(null);
+  }
 
   async function handleSearch(e: FormEvent) {
     e.preventDefault();
     if (!query.trim() || searching) {
       return;
     }
+    searchAbortRef.current?.abort();
+    docAbortRef.current?.abort();
+    docSeqRef.current += 1;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
+
     setSearching(true);
     setError(null);
     setHits(null);
@@ -64,17 +102,22 @@ export function LibraryPage() {
     setPackDocs(null);
     try {
       const packId = selectedPackId ? Number(selectedPackId) : undefined;
-      const res = await searchEvidence(query.trim(), packId);
-      setHits(res.hits);
-    } catch (err) {
-      if (err instanceof StaleSessionError) {
+      const res = await searchEvidence(query.trim(), packId, controller.signal);
+      if (seq !== searchSeqRef.current || controller.signal.aborted) {
         return;
       }
-      setHits(null);
-      setSelectedEvidence(null);
-      setPackDocs(null);
+      setHits(res.hits);
+    } catch (err) {
+      if (seq !== searchSeqRef.current || controller.signal.aborted || err instanceof StaleSessionError) {
+        return;
+      }
+      clearStaleProtectedState();
       if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
-        setPacks((prev) => (selectedPackId ? prev.filter((p) => String(p.id) !== selectedPackId) : prev));
+        if (selectedPackId) {
+          setPacks((prev) => prev.filter((p) => String(p.id) !== selectedPackId));
+          setSelectedPackId("");
+        }
+        void refreshAuthorizedPacks();
       }
       setError(
         err instanceof ApiError
@@ -82,11 +125,16 @@ export function LibraryPage() {
           : { code: "SEARCH_FAILED", message: "Search failed." },
       );
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current && !controller.signal.aborted) {
+        setSearching(false);
+      }
     }
   }
 
   function handleClearSearch() {
+    searchAbortRef.current?.abort();
+    searchSeqRef.current += 1;
+    setSearching(false);
     setQuery("");
     setHits(null);
     setSelectedEvidence(null);
@@ -112,7 +160,12 @@ export function LibraryPage() {
       if (seq !== docSeqRef.current || controller.signal.aborted || err instanceof StaleSessionError) {
         return;
       }
-      setPackDocs(null);
+      clearStaleProtectedState();
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
+        setPacks((prev) => prev.filter((p) => p.id !== packId));
+        setSelectedPackId((prev) => (prev === String(packId) ? "" : prev));
+        void refreshAuthorizedPacks();
+      }
       setError(
         err instanceof ApiError
           ? { code: err.code, message: err.message, requestId: err.requestId }
@@ -156,9 +209,8 @@ export function LibraryPage() {
                 value={selectedPackId}
                 onChange={(e) => {
                   setSelectedPackId(e.target.value);
-                  setHits(null);
-                  setSelectedEvidence(null);
-                  setPackDocs(null);
+                  clearStaleProtectedState();
+                  setError(null);
                 }}
                 disabled={searching}
               >

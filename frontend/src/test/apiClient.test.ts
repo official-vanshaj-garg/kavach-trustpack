@@ -159,5 +159,23 @@ describe("API client and security boundaries", () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     await expect(requestJson("/packs")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
     await expect(requestJson("/packs")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    // UI-R01: user AbortController cancellation during body consumption classifies as ABORTED
+    const abortCtrl = new AbortController();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => new Promise(() => {}),
+    } as unknown as Response);
+    const pendingAbort = requestJson("/packs", { signal: abortCtrl.signal, timeoutMs: 5_000 });
+    abortCtrl.abort();
+    await expect(pendingAbort).rejects.toMatchObject({ code: "ABORTED" });
+
+    // UI-R05: nested item validators reject malformed records
+    const { isAskData, isAuditData, isPackSummary, isSearchData } = await import("../api/validators");
+    expect(isPackSummary({ id: 1, title: "X", version: 1, access: "public", publisher: "p", doc_count: 1 })).toBe(false);
+    expect(isSearchData({ hits: [{ citation_id: "BAD", pack_id: 1 }] })).toBe(false);
+    expect(isAskData({ mode: "ai", answer: "", citations: [], model: "gemma4:e2b", elapsed_ms: 1 })).toBe(false);
+    expect(isAuditData({ events: [{ id: 0 }], next_cursor: null })).toBe(false);
   });
 });

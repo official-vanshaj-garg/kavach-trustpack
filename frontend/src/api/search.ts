@@ -1,14 +1,6 @@
 import type { SearchData } from "../types/api";
 import { requestJson } from "./client";
-
-function isSearchData(v: unknown): boolean {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    !Array.isArray(v) &&
-    Array.isArray((v as Record<string, unknown>).hits)
-  );
-}
+import { isSearchData } from "./validators";
 
 export function searchEvidence(
   query: string,

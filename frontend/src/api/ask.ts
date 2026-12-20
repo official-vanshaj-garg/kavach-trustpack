@@ -1,19 +1,6 @@
 import type { AskData } from "../types/api";
 import { requestJson } from "./client";
-
-function isAskData(v: unknown): boolean {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) {
-    return false;
-  }
-  const r = v as Record<string, unknown>;
-  return (
-    (r.mode === "ai" || r.mode === "sources" || r.mode === "no_evidence") &&
-    typeof r.answer === "string" &&
-    Array.isArray(r.citations) &&
-    (r.model === null || typeof r.model === "string") &&
-    typeof r.elapsed_ms === "number"
-  );
-}
+import { isAskData } from "./validators";
 
 export function askQuestion(
   question: string,

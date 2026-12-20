@@ -34,6 +34,7 @@ export function ImportPage() {
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<ImportData | null>(null);
   const [currentPacks, setCurrentPacks] = useState<PackSummary[] | null>(null);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
   const [error, setError] = useState<{
     code: string;
     message: string;
@@ -45,6 +46,7 @@ export function ImportPage() {
     setFile(null);
     setResult(null);
     setError(null);
+    setRefreshWarning(null);
     if (inputRef.current) {
       inputRef.current.value = "";
     }
@@ -55,14 +57,17 @@ export function ImportPage() {
     setFile(selected);
     setResult(null);
     setError(null);
+    setRefreshWarning(null);
   }
 
   async function refreshPacks() {
     try {
       const res = await listPacks();
       setCurrentPacks(res.packs);
+      setRefreshWarning(null);
     } catch {
-      // Backend listPacks availability handled independently.
+      setCurrentPacks(null);
+      setRefreshWarning("Could not refresh the authorized package list after this operation.");
     }
   }
 
@@ -74,6 +79,8 @@ export function ImportPage() {
     setPending(true);
     setResult(null);
     setError(null);
+    setCurrentPacks(null);
+    setRefreshWarning(null);
     try {
       const data = await importPack(file);
       setResult(data);
@@ -188,6 +195,13 @@ export function ImportPage() {
       )}
 
       {displayedChecks && <VerificationChecks checks={displayedChecks} />}
+
+      {refreshWarning && (
+        <div className="alert alert-warning" role="status">
+          <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+          <span>{refreshWarning}</span>
+        </div>
+      )}
 
       {currentPacks && currentPacks.length > 0 && (
         <section className="card" aria-label="Refreshed active packages">

@@ -44,6 +44,10 @@ export function AskPage({ health }: { health: HealthData | null }) {
     if (!question.trim() || pending) {
       return;
     }
+    if (Array.from(question).length > 500) {
+      setError({ code: "INVALID_REQUEST", message: "Question must be at most 500 Unicode characters." });
+      return;
+    }
     const controller = new AbortController();
     abortRef.current = controller;
     setPending(true);
@@ -57,6 +61,15 @@ export function AskPage({ health }: { health: HealthData | null }) {
     } catch (err) {
       if (err instanceof StaleSessionError) {
         return;
+      }
+      setResult(null);
+      setDrawerEvidence(null);
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
+        if (selectedPackId) {
+          setPacks((prev) => prev.filter((p) => String(p.id) !== selectedPackId));
+          setSelectedPackId("");
+        }
+        listPacks().then((res) => setPacks(res.packs)).catch(() => {});
       }
       if (err instanceof ApiError) {
         setError({ code: err.code, message: err.message, requestId: err.requestId });

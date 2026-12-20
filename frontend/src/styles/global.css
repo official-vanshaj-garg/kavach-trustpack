@@ -25,6 +25,10 @@ textarea {
   outline-offset: 2px;
 }
 
+.sidebar :focus-visible {
+  outline-color: var(--cyan);
+}
+
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.9em;
@@ -114,7 +118,7 @@ code {
   padding-top: calc(var(--space) * 2);
   border-top: 1px solid rgba(131, 183, 212, 0.16);
   font-size: 12px;
-  color: #b7cadb;
+  color: #d5e3ef;
 }
 
 .workspace-main {

@@ -1,31 +1,6 @@
 import type { AuthData, HealthData } from "../types/api";
 import { ApiError, bumpAuthEpoch, requestJson, setCsrfToken } from "./client";
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function isHealthData(v: unknown): boolean {
-  return (
-    isRecord(v) &&
-    typeof v.app === "string" &&
-    typeof v.db === "boolean" &&
-    typeof v.cedar_ready === "boolean" &&
-    typeof v.ai_ready === "boolean" &&
-    typeof v.model === "string" &&
-    typeof v.version === "string"
-  );
-}
-
-function isAuthData(v: unknown): boolean {
-  return (
-    isRecord(v) &&
-    isRecord(v.user) &&
-    typeof v.user.id === "string" &&
-    (v.user.role === "reader" || v.user.role === "reviewer") &&
-    typeof v.csrf_token === "string"
-  );
-}
+import { isAuthData, isHealthData } from "./validators";
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthData> {
   return requestJson<HealthData>("/health", {

@@ -42,6 +42,19 @@ export function App() {
   }, [clearProtectedState]);
 
   useEffect(() => {
+    function handlePageShow(event: PageTransitionEvent) {
+      if (!event.persisted) {
+        return;
+      }
+      fetchMe()
+        .then((res) => setUser(res.user))
+        .catch(() => clearProtectedState());
+    }
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, [clearProtectedState]);
+
+  useEffect(() => {
     const controller = new AbortController();
     fetchMe(controller.signal)
       .then((res) => {

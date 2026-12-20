@@ -361,4 +361,79 @@ describe("P0 screens and security UI guarantees", () => {
     await screen.findByText(/STORAGE_ERROR:/);
     expect(screen.queryByText("Stale excerpt")).not.toBeInTheDocument();
   });
+
+  it("UI-R03/R07: 404 on Read documents clears prior search canary, pack card, and drawer; Shift+Tab wraps in drawer", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({
+          request_id: "r-p1",
+          data: {
+            packs: [
+              {
+                id: 7,
+                title: "Reviewer Training",
+                version: 1,
+                access: "reviewer",
+                publisher: "demo-publisher",
+                issued_at: "2026-12-18T10:00:00Z",
+                expires_at: "2027-02-28T23:59:59Z",
+                doc_count: 1,
+              },
+            ],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          request_id: "r-s1",
+          data: {
+            hits: [
+              {
+                citation_id: "C1",
+                pack_id: 7,
+                version: 1,
+                doc_id: "practice-note",
+                title: "Fictional reviewer note",
+                source_name: "Fictional KAVACH demo",
+                source_url: "https://sachet.ndma.gov.in/DosDont",
+                source_section: "Review",
+                excerpt: "Marker KAVACHFROSTCANARY42",
+                start_offset: 0,
+                end_offset: 26,
+              },
+            ],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ request_id: "r-404", error: { code: "NOT_FOUND", message: "Resource unavailable." } }, 404),
+      )
+      .mockResolvedValueOnce(jsonResponse({ request_id: "r-p2", data: { packs: [] } }));
+
+    render(<LibraryPage />);
+    await screen.findByText("Reviewer Training");
+
+    fireEvent.change(screen.getByLabelText(/Search verified passages/i), { target: { value: "canary" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText(/KAVACHFROSTCANARY42/);
+
+    // UI-R07: Inspect source focuses Close button and Shift+Tab wraps to the HTTPS link
+    const inspectBtn = screen.getByRole("button", { name: /Inspect source/i });
+    inspectBtn.focus();
+    fireEvent.click(inspectBtn);
+    const closeBtn = await screen.findByRole("button", { name: /Close source drawer/i });
+    expect(document.activeElement).toBe(closeBtn);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(screen.getByRole("link"));
+    fireEvent.click(closeBtn);
+    await waitFor(() => expect(document.activeElement).toBe(inspectBtn));
+
+    // UI-R03: Read documents returns 404 -> clears canary hit AND stale pack card, reloads authorized packs
+    fireEvent.click(screen.getByRole("button", { name: /Read documents/i }));
+    await screen.findByText(/NOT_FOUND:/);
+    await waitFor(() => {
+      expect(screen.queryByText(/KAVACHFROSTCANARY42/)).not.toBeInTheDocument();
+      expect(screen.queryByText("Reviewer Training")).not.toBeInTheDocument();
+    });
+  });
 });
