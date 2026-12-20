@@ -1,24 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchMe, logout } from "./api/auth";
-import { ApiError, setUnauthorizedHandler, StaleSessionError } from "./api/client";
+import { ApiError, bumpAuthEpoch, getAuthEpoch, getCsrfToken, requestJson, setUnauthorizedHandler, StaleSessionError } from "./api/client";
+import { isAuthData } from "./api/validators";
+import { SourceActions } from "./components/SourceAction";
+import { PocketNotes } from "./components/PocketNotes";
+import { TrustLens } from "./pages/TrustLens";
+import type { PackRef } from "./components/currentSource";
 import { AppShell } from "./components/AppShell";
 import { LoadingState } from "./components/LoadingState";
-import type { WorkspaceTab } from "./components/Sidebar";
+import { titles, type WorkspaceTab } from "./components/Sidebar";
 import { AskPage } from "./pages/AskPage";
 import { AuditPage } from "./pages/AuditPage";
 import { ImportPage } from "./pages/ImportPage";
+import { KitPage, type KitProgress } from "./pages/KitPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SignInPage } from "./pages/SignInPage";
-import type { HealthData, UserInfo } from "./types/api";
-
-const PAGE_TITLES: Record<WorkspaceTab, string> = {
-  overview: "Overview",
-  library: "Knowledge Library",
-  ask: "Ask KAVACH",
-  import: "Import TrustPack",
-  audit: "Security Audit Log",
-};
+import type { AuthData, HealthData, UserInfo } from "./types/api";
 
 export function App() {
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -28,13 +26,47 @@ export function App() {
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [tab, setTab] = useState<WorkspaceTab>("overview");
+  const [reviewed, setReviewed] = useState<PackRef[]>([]);
+  const [kit, setKit] = useState<KitProgress | null>(null);
 
   const clearProtectedState = useCallback(() => {
     setUser(null);
+    setKit(null);
+    setReviewed([]);
     setHealth(null);
     setLogoutError(null);
     setTab("overview");
   }, []);
+
+  // The HttpOnly cookie can change in another tab. Check the session-bound CSRF
+  // value as well as identity, without replacing the active client's CSRF token.
+  const checkSession = useCallback(async () => {
+    const epoch = getAuthEpoch();
+    if (!user) return false;
+    try {
+      const data = await requestJson<AuthData>("/auth/me", { validateData: isAuthData });
+      if (epoch !== getAuthEpoch()) return false;
+      if (data.user.id === user.id && data.user.role === user.role && data.csrf_token === getCsrfToken()) return true;
+    } catch {
+      if (epoch !== getAuthEpoch()) return false;
+    }
+    bumpAuthEpoch();
+    clearProtectedState();
+    return false;
+  }, [user, clearProtectedState]);
+
+  useEffect(() => {
+    if (!user) return;
+    const check = () => { if (!document.hidden) void checkSession(); };
+    const interval = window.setInterval(check, 15000);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [user, checkSession]);
 
   useEffect(() => {
     setUnauthorizedHandler(clearProtectedState);
@@ -46,13 +78,20 @@ export function App() {
       if (!event.persisted) {
         return;
       }
+      clearProtectedState();
+      setCheckingSession(true);
       fetchMe()
         .then((res) => setUser(res.user))
-        .catch(() => clearProtectedState());
+        .catch(() => clearProtectedState())
+        .finally(() => setCheckingSession(false));
     }
     window.addEventListener("pageshow", handlePageShow);
     return () => window.removeEventListener("pageshow", handlePageShow);
   }, [clearProtectedState]);
+
+  useEffect(() => {
+    document.documentElement.scrollTop = 0;
+  }, [tab, user]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -125,29 +164,39 @@ export function App() {
     user.role !== "reviewer" && (tab === "import" || tab === "audit") ? "overview" : tab;
 
   return (
-    <AppShell
-      user={user}
-      activeTab={effectiveTab}
-      pageTitle={PAGE_TITLES[effectiveTab]}
-      health={health}
-      logoutError={logoutError}
-      loggingOut={loggingOut}
-      onSelectTab={(next) => {
-        setLogoutError(null);
-        setTab(next);
-      }}
-      onLogout={() => void handleLogout()}
-    >
-      {/* Key by user.id so switching roles never retains prior component state */}
-      <div key={user.id}>
-        {effectiveTab === "overview" && (
-          <OverviewPage user={user} onHealthUpdate={setHealth} onNavigate={setTab} />
-        )}
-        {effectiveTab === "library" && <LibraryPage />}
-        {effectiveTab === "ask" && <AskPage health={health} />}
-        {effectiveTab === "import" && user.role === "reviewer" && <ImportPage />}
-        {effectiveTab === "audit" && user.role === "reviewer" && <AuditPage />}
-      </div>
-    </AppShell>
+    <PocketNotes key={JSON.stringify([user.id, user.role])} checkSession={checkSession}>
+      <AppShell
+        user={user}
+        activeTab={effectiveTab}
+        pageTitle={titles[effectiveTab]}
+        health={health}
+        logoutError={logoutError}
+        loggingOut={loggingOut}
+        onSelectTab={(next) => {
+          setLogoutError(null);
+          setTab(next);
+        }}
+        onLogout={() => void handleLogout()}
+      >
+        {/* Discard the mounted view when account or role changes. */}
+        <SourceActions>
+          {effectiveTab === "overview" && (
+            <OverviewPage user={user} onHealthUpdate={setHealth} onNavigate={setTab}
+              reviewed={reviewed} onReviewed={(ref, visible) => setReviewed(prev => [
+                ref, ...prev.filter(item => item.packId !== ref.packId &&
+                  visible.some(pack => pack.id === item.packId && pack.version === item.version)),
+              ].slice(0, 32))} />
+          )}
+          {effectiveTab === "kit" && (
+            <KitPage progress={kit} onProgress={setKit} onGuide={() => setTab("library")} />
+          )}
+          {effectiveTab === "trust" && <TrustLens user={user} onNavigate={setTab} onHealthUpdate={setHealth} />}
+          {effectiveTab === "library" && <LibraryPage />}
+          {effectiveTab === "ask" && <AskPage health={health} />}
+          {effectiveTab === "import" && user.role === "reviewer" && <ImportPage />}
+          {effectiveTab === "audit" && user.role === "reviewer" && <AuditPage />}
+        </SourceActions>
+      </AppShell>
+    </PocketNotes>
   );
 }

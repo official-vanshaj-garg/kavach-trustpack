@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, MinusCircle, XCircle } from "lucide-react";
+import { CheckCircle2, MinusCircle, XCircle } from "lucide-react";
 import type { CheckState } from "../types/api";
 
 export function CheckStateBadge({ state }: { state: CheckState }) {
@@ -36,8 +36,8 @@ export function ReadinessBadge({ ready, label }: { ready: boolean; label: string
     );
   }
   return (
-    <span className="badge badge-review">
-      <AlertTriangle size={14} aria-hidden="true" />
+    <span className="badge badge-neutral">
+      <MinusCircle size={14} aria-hidden="true" />
       {label}: Unavailable
     </span>
   );

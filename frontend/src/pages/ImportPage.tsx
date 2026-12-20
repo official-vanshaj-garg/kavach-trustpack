@@ -1,10 +1,9 @@
-import { ChangeEvent, FormEvent, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, FileUp, Trash2 } from "lucide-react";
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, FileUp, ShieldCheck, Trash2, XCircle } from "lucide-react";
 import { ApiError, StaleSessionError } from "../api/client";
 import { importPack, listPacks } from "../api/packs";
-import { ErrorState } from "../components/ErrorState";
 import { LoadingState } from "../components/LoadingState";
-import { PackCard } from "../components/PackCard";
+import { PackIcon } from "../components/PackCard";
 import { VerificationChecks } from "../components/VerificationChecks";
 import type { CheckState, ImportData, PackSummary } from "../types/api";
 
@@ -15,20 +14,21 @@ const ERROR_EXPLANATIONS: Record<string, string> = {
   PAYLOAD_TOO_LARGE: "The upload or decoded payload exceeds the 1 MiB / 512 KiB limit.",
   UNKNOWN_KEY: "The signing key ID is not present in the local trusted publisher registry.",
   KEY_DISABLED: "The signing key has been disabled in the local trusted publisher registry.",
-  BAD_SIGNATURE: "Ed25519 signature verification failed; this file may have been modified.",
+  BAD_SIGNATURE: "The signature does not match this file. It may have changed since signing. Get a fresh copy from the publisher.",
   SCHEMA_INVALID: "The signed payload failed strict schema validation.",
   KEY_SCOPE_MISMATCH: "The signing key is not authorized for this publisher, collection, or access class.",
   HASH_MISMATCH: "One or more document SHA-256 hashes do not match the signed manifest.",
   FUTURE_ISSUE: "The package issue timestamp is too far ahead of the server UTC clock.",
   EXPIRED: "The package has expired according to the server UTC clock.",
-  VERSION_ROLLBACK: "Older versions cannot replace or downgrade the installed high-water version.",
+  VERSION_ROLLBACK: "A newer version was already installed. Keep the current version or choose a newer update.",
   VERSION_CONFLICT: "A different package digest is already installed for this version number.",
   POLICY_DENIED: "AWS Cedar denied ImportPack for the current user.",
-  CEDAR_ERROR: "The AWS Cedar policy engine could not evaluate authorization (fail-closed).",
+  CEDAR_ERROR: "The AWS Cedar policy engine could not evaluate authorization.",
   STORAGE_ERROR: "Local SQLite storage or trust registry is unavailable.",
 };
 
 export function ImportPage() {
+  const outcomeRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [pending, setPending] = useState(false);
@@ -41,6 +41,12 @@ export function ImportPage() {
     requestId?: string | null;
     checks?: Record<string, CheckState>;
   } | null>(null);
+
+  useEffect(() => {
+    if (!pending && (result || error) && window.matchMedia?.("(max-width: 760px)").matches) {
+      outcomeRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [pending, result, error]);
 
   function clearSelection() {
     setFile(null);
@@ -73,7 +79,7 @@ export function ImportPage() {
 
   async function handleImport(e: FormEvent) {
     e.preventDefault();
-    if (!file || pending) {
+    if (!file || pending || file.size > MAX_UPLOAD_BYTES) {
       return;
     }
     setPending(true);
@@ -109,110 +115,85 @@ export function ImportPage() {
   const nonKavachExt = file ? !file.name.toLowerCase().endsWith(".kavach") : false;
   const displayedChecks = result?.checks ?? error?.checks;
 
+  const rejection = error && Object.hasOwn(ERROR_EXPLANATIONS, error.code) && !["STORAGE_ERROR", "CEDAR_ERROR"].includes(error.code);
   return (
-    <div>
+    <div className="page">
       <div className="page-header">
         <div>
-          <h1>Import TrustPack</h1>
-          <p>
-            Select a signed <code>.kavach</code> package. Backend AWS Cedar evaluates <code>ImportPack</code> before upload bytes are verified.
-          </p>
+          <h1>Manage Updates</h1>
+          <p>Install a signed TrustPack from a trusted publisher.</p>
         </div>
       </div>
-
-      <section className="card">
-        <form onSubmit={handleImport}>
-          <div className="field">
-            <label htmlFor="kavach-file-input">Signed package file (.kavach, max 1 MiB)</label>
-            <input
-              ref={inputRef}
-              id="kavach-file-input"
-              className="input"
-              type="file"
-              accept=".kavach,.json"
-              onChange={handleFileChange}
-              disabled={pending}
-            />
-          </div>
-
-          {file && (
-            <div style={{ marginBottom: 16 }}>
-              <p className="meta-row" style={{ margin: "0 0 8px" }}>
-                <span>Selected: <strong>{file.name}</strong></span>
-                <span>Size: {(file.size / 1024).toFixed(1)} KiB ({file.size} bytes)</span>
-              </p>
-              {exceedsUxLimit && (
-                <div className="alert alert-warning" role="status">
-                  <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>File exceeds the 1 MiB (1,048,576 bytes) upload bound and will be rejected by the server.</span>
+      <div className="updates">
+        <section className="card uploader">
+          <h2>Select knowledge package</h2>
+          <form onSubmit={handleImport}>
+            <label className="file-picker" htmlFor="kavach-file-input">
+              <FileUp size={30} aria-hidden="true" />
+              <strong>{file ? file.name : "Choose a file"}</strong>
+              <span>Signed package file · .kavach · up to 1 MiB</span>
+              {file && <span>{(file.size / 1024).toFixed(1)} KiB ({file.size} bytes)</span>}
+              <input ref={inputRef} id="kavach-file-input" type="file" accept=".kavach,.json"
+                onChange={handleFileChange} disabled={pending} />
+            </label>
+            {exceedsUxLimit && <div className="alert alert-warning" role="status">
+              <AlertTriangle size={18} />File exceeds the 1 MiB upload limit. Select a smaller file.
+            </div>}
+            {nonKavachExt && <div className="alert alert-info" role="status">The usual TrustPack extension is .kavach.</div>}
+            <div className="import-actions">
+              <button type="submit" className="btn btn-primary" disabled={!file || exceedsUxLimit || pending}>
+                <ShieldCheck size={18} aria-hidden="true" />{pending ? "Checking…" : "Verify and install"}
+              </button>
+              {file && <button type="button" className="btn-icon" aria-label="Remove file" title="Remove file"
+                onClick={clearSelection} disabled={pending}><Trash2 size={18} /></button>}
+            </div>
+          </form>
+          {currentPacks && currentPacks.length > 0 && (
+            <div className="installed">
+              <h3>Currently installed</h3>
+              {currentPacks.map(pack => (
+                <div className="installed-row" key={pack.id}>
+                  <PackIcon pack={pack} />
+                  <span>{pack.title}</span>
+                  <strong>Version {pack.version}</strong>
                 </div>
-              )}
-              {nonKavachExt && (
-                <div className="alert alert-info" role="status">
-                  <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>Expected a <code>.kavach</code> extension (UX check only; backend validates JSON envelope contents).</span>
-                </div>
-              )}
+              ))}
             </div>
           )}
-
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-            <button type="submit" className="btn btn-primary" disabled={!file || pending}>
-              <FileUp size={18} aria-hidden="true" />
-              {pending ? "Verifying & importing..." : "Verify and import"}
-            </button>
-            {file && (
-              <button type="button" className="btn btn-secondary" onClick={clearSelection} disabled={pending}>
-                <Trash2 size={16} aria-hidden="true" />
-                Remove file
-              </button>
-            )}
-          </div>
-        </form>
-      </section>
-
-      {pending && <LoadingState message="Evaluating Cedar policy and verifying Ed25519 signature..." />}
-
-      {result && (
-        <section className="card" aria-live="polite">
-          <div className="alert alert-success">
-            <CheckCircle2 size={20} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>{result.reason}:</strong> {result.pack.title} (v{result.pack.version}) — Demo publisher signature verified.
+        </section>
+        <section ref={outcomeRef} className="card outcome" aria-label="Update result" aria-live="polite">
+          {pending && !result && !error && <LoadingState message="Checking access and verifying the package…" />}
+          {!pending && !result && !error && (
+            <div className="waiting">
+              <ShieldCheck size={34} aria-hidden="true" /><h2>Verification results</h2>
+              <p>Verify and install a file to see the publisher, integrity and version checks here.</p>
             </div>
-          </div>
-          <PackCard pack={result.pack} />
+          )}
+          {result && (
+            <div className="alert alert-success"><CheckCircle2 size={20} aria-hidden="true" />
+              <div>
+                <strong>{result.reason === "ACCEPTED" ? "Update installed" : "Already installed"}</strong>
+                <p>{result.pack.title} · v{result.pack.version}</p>
+                <details><summary>Technical details</summary><code>{result.reason}: {result.pack.publisher}</code></details>
+              </div>
+            </div>
+          )}
+          {error && (
+            <div className="alert alert-error" role="alert"><XCircle size={20} />
+              <div>
+                <strong>{rejection ? "Update rejected" : "Installation could not be confirmed"}</strong>
+                <p>{error.message}</p>
+                {rejection && <p>The active knowledge corpus remains unchanged.</p>}
+                <details><summary>Technical details</summary>
+                  <code>{error.code}: {error.requestId ?? "No request ID returned"}</code>
+                </details>
+              </div>
+            </div>
+          )}
+          {displayedChecks && <VerificationChecks checks={displayedChecks} />}
         </section>
-      )}
-
-      {error && (
-        <section className="card" aria-live="assertive">
-          <ErrorState code={error.code} message={error.message} requestId={error.requestId} />
-          <p style={{ margin: 0, fontSize: 14, color: "var(--muted)" }}>
-            This package was <strong>not</strong> activated. The active knowledge corpus remains unchanged.
-          </p>
-        </section>
-      )}
-
-      {displayedChecks && <VerificationChecks checks={displayedChecks} />}
-
-      {refreshWarning && (
-        <div className="alert alert-warning" role="status">
-          <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>{refreshWarning}</span>
-        </div>
-      )}
-
-      {currentPacks && currentPacks.length > 0 && (
-        <section className="card" aria-label="Refreshed active packages">
-          <h2>Active Packages After Operation</h2>
-          <div className="grid-2">
-            {currentPacks.map((pack) => (
-              <PackCard key={pack.id} pack={pack} />
-            ))}
-          </div>
-        </section>
-      )}
+      </div>
+      {refreshWarning && <div className="alert alert-warning" role="status"><AlertTriangle size={18} />{refreshWarning}</div>}
     </div>
   );
 }

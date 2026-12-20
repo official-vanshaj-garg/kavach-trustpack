@@ -29,22 +29,18 @@ export function AppShell({
 }: AppShellProps) {
   return (
     <div className="workspace-layout">
-      <Sidebar user={user} activeTab={activeTab} onSelectTab={onSelectTab} />
+      <Sidebar user={user} activeTab={activeTab} onSelectTab={onSelectTab} loggingOut={loggingOut} onLogout={onLogout} />
       <div className="workspace-main">
         <Header
           title={pageTitle}
+          onHome={() => onSelectTab("overview")}
           user={user}
           health={health}
-          loggingOut={loggingOut}
-          onLogout={onLogout}
         />
         <main className="main-content">
           {logoutError && <ErrorState code="LOGOUT_FAILED" message={logoutError} />}
           {children}
         </main>
-        <footer className="footer-note">
-          KAVACH TrustPack · Independent AWS Winter Hacks 2026 prototype · Loopback local workspace
-        </footer>
       </div>
     </div>
   );

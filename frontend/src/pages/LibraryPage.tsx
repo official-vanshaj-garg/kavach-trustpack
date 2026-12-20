@@ -18,6 +18,7 @@ export function LibraryPage() {
   const [hits, setHits] = useState<Evidence[] | null>(null);
   const [selectedEvidence, setSelectedEvidence] = useState<Evidence | null>(null);
   const [packDocs, setPackDocs] = useState<{ packId: number; version: number; documents: SignedDocument[] } | null>(null);
+  const [opening, setOpening] = useState(false);
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<{ code: string; message: string; requestId?: string | null } | null>(null);
@@ -77,6 +78,7 @@ export function LibraryPage() {
     docAbortRef.current?.abort();
     searchSeqRef.current += 1;
     docSeqRef.current += 1;
+    setOpening(false);
     setSearching(false);
     setHits(null);
     setSelectedEvidence(null);
@@ -95,6 +97,7 @@ export function LibraryPage() {
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
 
+    setOpening(false);
     setSearching(true);
     setError(null);
     setHits(null);
@@ -113,10 +116,8 @@ export function LibraryPage() {
       }
       clearStaleProtectedState();
       if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
-        if (selectedPackId) {
-          setPacks((prev) => prev.filter((p) => String(p.id) !== selectedPackId));
-          setSelectedPackId("");
-        }
+        setPacks([]);
+        setSelectedPackId("");
         void refreshAuthorizedPacks();
       }
       setError(
@@ -146,6 +147,7 @@ export function LibraryPage() {
     const controller = new AbortController();
     docAbortRef.current = controller;
     const seq = ++docSeqRef.current;
+    setOpening(true);
 
     setError(null);
     setSelectedEvidence(null);
@@ -155,6 +157,14 @@ export function LibraryPage() {
       if (seq !== docSeqRef.current || controller.signal.aborted) {
         return;
       }
+      const pack = packs.find(p => p.id === packId);
+      if (!pack || packId !== res.pack_id || pack.version !== res.version) {
+        clearStaleProtectedState();
+        setPacks([]);
+        setError({ code: "RESULT_STALE", message: "This collection changed. Open the current version again." });
+        void refreshAuthorizedPacks();
+        return;
+      }
       setPackDocs({ packId: res.pack_id, version: res.version, documents: res.documents });
     } catch (err) {
       if (seq !== docSeqRef.current || controller.signal.aborted || err instanceof StaleSessionError) {
@@ -162,7 +172,7 @@ export function LibraryPage() {
       }
       clearStaleProtectedState();
       if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
-        setPacks((prev) => prev.filter((p) => p.id !== packId));
+        setPacks([]);
         setSelectedPackId((prev) => (prev === String(packId) ? "" : prev));
         void refreshAuthorizedPacks();
       }
@@ -171,100 +181,83 @@ export function LibraryPage() {
           ? { code: err.code, message: err.message, requestId: err.requestId }
           : { code: "DOCUMENTS_FAILED", message: "Unable to open package documents." },
       );
+    } finally {
+      if (seq === docSeqRef.current && !controller.signal.aborted) setOpening(false);
     }
   }
 
   return (
-    <div>
+    <div className="page">
       <div className="page-header">
         <div>
-          <h1>Authorized Knowledge Library</h1>
-          <p>Browse current verified packages and search authorized passages offline via SQLite FTS5.</p>
+          <h1>Field Guide</h1>
+          <p>Read the current documents available to your account.</p>
         </div>
       </div>
 
       {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
 
       <section className="card">
-        <form onSubmit={handleSearch} style={{ display: "grid", gap: 12 }}>
-          <div className="grid-2">
-            <div className="field" style={{ marginBottom: 0 }}>
-              <label htmlFor="library-search">Search verified passages</label>
-              <input
-                id="library-search"
-                className="input"
-                type="text"
-                placeholder="e.g. cold wave, warm layers, spare battery"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                maxLength={500}
-                disabled={searching}
-              />
-            </div>
-            <div className="field" style={{ marginBottom: 0 }}>
-              <label htmlFor="library-pack-filter">Filter by package (optional)</label>
-              <select
-                id="library-pack-filter"
-                className="select"
-                value={selectedPackId}
-                onChange={(e) => {
-                  setSelectedPackId(e.target.value);
-                  clearStaleProtectedState();
-                  setError(null);
-                }}
-                disabled={searching}
-              >
-                <option value="">All authorized current packages</option>
-                {packs.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.title} (v{p.version} · {p.access})
-                  </option>
-                ))}
-              </select>
+        <form onSubmit={handleSearch} className="search-form">
+          <div className="field">
+            <label htmlFor="library-search">Search verified passages</label>
+            <div className="input-wrap">
+              <Search size={18} aria-hidden="true" />
+              <input id="library-search" className="input" type="text" placeholder="Try “warm layers”"
+                value={query} onChange={(e) => { setQuery(e.target.value); clearStaleProtectedState(); }}
+                maxLength={500} disabled={searching} />
+              {query && <button type="button" className="btn-icon" onClick={handleClearSearch}
+                aria-label="Clear search" disabled={searching}><X size={17} /></button>}
             </div>
           </div>
-
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-            <button type="submit" className="btn btn-primary" disabled={searching || !query.trim()}>
-              <Search size={16} aria-hidden="true" />
-              {searching ? "Searching..." : "Search"}
-            </button>
-            {(query || hits !== null) && (
-              <button type="button" className="btn btn-secondary" onClick={handleClearSearch} disabled={searching}>
-                <X size={16} aria-hidden="true" />
-                Clear search
-              </button>
-            )}
+          <div className="field">
+            <label htmlFor="library-pack-filter">Collection</label>
+            <select id="library-pack-filter" className="select" value={selectedPackId}
+              onChange={(e) => {
+                setSelectedPackId(e.target.value);
+                clearStaleProtectedState();
+                setError(null);
+              }} disabled={searching}>
+              <option value="">All collections</option>
+              {packs.map((p) => <option key={p.id} value={String(p.id)}>{p.title} (v{p.version})</option>)}
+            </select>
           </div>
+          <button type="submit" className="btn btn-primary" disabled={searching || !query.trim()}>
+            {searching ? "Searching…" : "Search"}
+          </button>
         </form>
       </section>
-
-      {searching && <LoadingState message="Searching authorized FTS5 chunks..." />}
+      {opening && <LoadingState message="Checking current documents…" />}
+      {searching && <LoadingState message="Searching authorized passages…" />}
 
       {hits !== null && !searching && (
-        <section className="card" aria-label="Search results">
-          <h2>Search Results ({hits.length})</h2>
+        <section aria-label="Search results">
+          <h2 className="section-heading">Search results ({hits.length})</h2>
           {hits.length === 0 ? (
             <EmptyState message="No matching authorized passages found." />
           ) : (
-            <div style={{ display: "grid", gap: 12 }}>
+            <div>
               {hits.map((hit) => (
-                <EvidenceCard key={hit.citation_id} evidence={hit} onInspect={setSelectedEvidence} />
+                <EvidenceCard key={hit.citation_id} evidence={hit} onInspect={(item) => {
+                  docAbortRef.current?.abort();
+                  setOpening(false);
+                  setSelectedEvidence(item);
+                }} />
               ))}
             </div>
           )}
         </section>
       )}
 
-      <section className="card" aria-label="Current packages">
-        <h2>Current Authorized Packages</h2>
+      <section className="collections" aria-label="Current packages">
+        <h2>Current collections</h2>
         {loading ? (
           <LoadingState message="Loading authorized packages..." />
         ) : packs.length === 0 ? (
           <EmptyState message="No authorized current packages available." />
         ) : (
           <div className="grid-2">
-            {packs.map((pack) => (
+            {packs.filter(pack => !selectedPackId || String(pack.id) === selectedPackId).map((pack) => (
               <PackCard key={pack.id} pack={pack} onOpenDocuments={(id) => void openPackDocs(id)} />
             ))}
           </div>
@@ -274,6 +267,7 @@ export function LibraryPage() {
       <SourceDrawer
         evidence={selectedEvidence}
         packDocs={packDocs}
+        pack={packs.find(p => p.id === (packDocs?.packId ?? selectedEvidence?.pack_id))}
         onClose={() => {
           setSelectedEvidence(null);
           setPackDocs(null);

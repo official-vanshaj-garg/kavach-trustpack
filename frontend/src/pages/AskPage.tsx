@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { AlertCircle, Cpu, Send, Square } from "lucide-react";
+import { AlertCircle, BookOpen, CornerDownLeft, Search, Square } from "lucide-react";
 import { askQuestion } from "../api/ask";
 import { ApiError, StaleSessionError } from "../api/client";
 import { listPacks } from "../api/packs";
@@ -13,7 +13,6 @@ const EXAMPLE_PROMPTS = [
   "What should I prepare before a cold wave?",
   "Should I wear multiple clothing layers?",
   "Which item was added to the fictional v2 checklist?",
-  "Why store water when pipes might freeze?",
 ];
 
 export function AskPage({ health }: { health: HealthData | null }) {
@@ -57,7 +56,7 @@ export function AskPage({ health }: { health: HealthData | null }) {
     try {
       const packId = selectedPackId ? Number(selectedPackId) : undefined;
       const data = await askQuestion(question.trim(), packId, controller.signal);
-      setResult(data);
+      if (!controller.signal.aborted) setResult(data);
     } catch (err) {
       if (err instanceof StaleSessionError) {
         return;
@@ -66,9 +65,9 @@ export function AskPage({ health }: { health: HealthData | null }) {
       setDrawerEvidence(null);
       if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 409)) {
         if (selectedPackId) {
-          setPacks((prev) => prev.filter((p) => String(p.id) !== selectedPackId));
           setSelectedPackId("");
         }
+        setPacks([]);
         listPacks().then((res) => setPacks(res.packs)).catch(() => {});
       }
       if (err instanceof ApiError) {
@@ -86,154 +85,93 @@ export function AskPage({ health }: { health: HealthData | null }) {
     abortRef.current?.abort();
   }
 
+  function editQuestion(text: string) {
+    setQuestion(text);
+    setResult(null);
+    setError(null);
+    setDrawerEvidence(null);
+  }
+
   return (
-    <div>
+    <div className="page guidance">
       <div className="page-header">
         <div>
-          <h1>Ask KAVACH</h1>
-          <p>
-            Evidence-linked offline assistance over authorized packages. Authoritative answers are composed strictly from verified excerpts.
-          </p>
+          <h1>Find Guidance</h1>
+          <p>Ask about winter preparation and trace each passage to its source.</p>
         </div>
-        <span className={`badge ${health?.ai_ready ? "badge-accepted" : "badge-review"}`}>
-          <Cpu size={14} aria-hidden="true" />
-          {health ? (health.ai_ready ? `Local AI ready (${health.model})` : `Source-only fallback (${health.model} unavailable)`) : "Local AI status unknown"}
-        </span>
+        {!result && health && !health.ai_ready && <span className="badge badge-neutral"><BookOpen size={15} />Sources only</span>}
       </div>
-
-      <section className="card">
-        <div className="chip-row" aria-label="Supported demonstration questions">
-          {EXAMPLE_PROMPTS.map((prompt) => (
-            <button
-              key={prompt}
-              type="button"
-              className="chip"
-              onClick={() => setQuestion(prompt)}
-              disabled={pending}
-            >
-              {prompt}
-            </button>
-          ))}
-        </div>
-
+      <section className="card ask-form">
         <form onSubmit={handleAsk}>
-          <div className="field">
-            <label htmlFor="ask-pack-filter">Scope (optional)</label>
-            <select
-              id="ask-pack-filter"
-              className="select"
-              value={selectedPackId}
-              onChange={(e) => {
-                setSelectedPackId(e.target.value);
-                setResult(null);
-                setDrawerEvidence(null);
-              }}
-              disabled={pending}
-            >
-              <option value="">All authorized current packages</option>
-              {packs.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {p.title} (v{p.version} · {p.access})
-                </option>
-              ))}
+          <div className="spread">
+            <label htmlFor="ask-question-input">Your question</label>
+            <span className="sub">{Array.from(question).length} / 500</span>
+          </div>
+          <textarea id="ask-question-input" className="textarea" rows={2} value={question}
+            onChange={(e) => editQuestion(e.target.value)}
+            placeholder="What was added to the fictional v2 checklist?" disabled={pending} required />
+          <div className="ask-actions">
+            <select id="ask-pack-filter" aria-label="Collection" className="select" value={selectedPackId}
+              onChange={(e) => { setSelectedPackId(e.target.value); editQuestion(question); }} disabled={pending}>
+              <option value="">All collections</option>
+              {packs.map((p) => <option key={p.id} value={String(p.id)}>{p.title} (v{p.version})</option>)}
             </select>
-          </div>
-
-          <div className="field">
-            <label htmlFor="ask-question-input">Question (1–500 characters)</label>
-            <textarea
-              id="ask-question-input"
-              className="textarea"
-              rows={3}
-              maxLength={500}
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Ask about cold-wave preparedness or the fictional checklist..."
-              disabled={pending}
-              required
-            />
-          </div>
-
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            {pending && <button type="button" className="btn btn-secondary" onClick={handleCancel}>
+              <Square size={14} />Cancel wait
+            </button>}
             <button type="submit" className="btn btn-primary" disabled={pending || !question.trim()}>
-              <Send size={16} aria-hidden="true" />
-              {pending ? "Evaluating authorized evidence..." : "Ask locally"}
+              <Search size={17} />{pending ? "Searching…" : "Ask locally"}
             </button>
-            {pending && (
-              <button type="button" className="btn btn-secondary" onClick={handleCancel}>
-                <Square size={14} aria-hidden="true" />
-                Cancel wait
-              </button>
-            )}
           </div>
-          {pending && (
-            <p style={{ fontSize: 12, color: "var(--muted)", margin: "8px 0 0" }}>
-              Cancelling stops waiting in the browser; any active local model generation finishes on the backend before freeing the slot.
-            </p>
-          )}
         </form>
       </section>
-
-      {pending && <LoadingState message="Checking Cedar QueryPack authorization and retrieving local evidence..." />}
-
-      {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
-
+      {pending && <LoadingState message="Checking access and finding passages on this device…" />}
+      {error && <ErrorState {...error} />}
       {result && (
-        <section className="card" aria-live="polite">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-            <span className="badge badge-neutral">
-              <Cpu size={14} aria-hidden="true" />
-              {result.model ? `Local model: ${result.model}` : "Source-only (no model output)"}
-            </span>
-            <span className="meta-row">Elapsed: {result.elapsed_ms} ms</span>
-          </div>
-
+        <section className="results" aria-live="polite">
           {result.mode === "no_evidence" && (
-            <div className="alert alert-warning">
-              <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-              <span>
-                No authorized supporting evidence found. Try a supported preparedness question or broaden the selected package scope.
-              </span>
+            <div className="alert alert-warning"><AlertCircle size={18} />
+              No authorized supporting evidence found. Try a different question or collection.
             </div>
           )}
-
           {result.mode === "sources" && (
-            <div className="alert alert-warning">
-              <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-              <span>
-                {result.model
-                  ? "Insufficient support in the retrieved passages. Related verified sources are shown below."
-                  : "AI answer unavailable. Verified sources only."}
-              </span>
+            <div className={result.model ? "alert alert-warning" : "alert alert-info"}>
+              <BookOpen size={18} />
+              {result.model ? "Insufficient support in the retrieved passages. Related verified sources are shown below."
+                : "AI answer unavailable. Verified sources only."}
             </div>
           )}
-
           {result.mode === "ai" && (
-            <div style={{ marginBottom: 16 }}>
+            <div className="card">
               <h2>Verified Excerpt Answer</h2>
               <div className="quote-box">{result.answer}</div>
             </div>
           )}
-
           {result.citations.length > 0 && (
             <div>
-              <h3>Supporting Sources ({result.citations.length})</h3>
-              <div style={{ display: "grid", gap: 12 }}>
-                {result.citations.map((c) => (
-                  <EvidenceCard
-                    key={c.citation_id}
-                    evidence={c}
-                    onInspect={setDrawerEvidence}
-                    showExcerpt={result.mode !== "ai"}
-                  />
-                ))}
+              <div className="spread section-heading">
+                <h2>View sources ({result.citations.length})</h2>
+                {result.model && <span className="sub">Local model: {result.model} · {result.elapsed_ms} ms</span>}
               </div>
+              {result.citations.map(c => <EvidenceCard key={c.citation_id} evidence={c}
+                onInspect={setDrawerEvidence} showExcerpt={result.mode !== "ai"} />)}
             </div>
           )}
         </section>
       )}
-
-      <SourceDrawer evidence={drawerEvidence} onClose={() => setDrawerEvidence(null)} />
+      {!pending && !result?.citations.length && (
+        <section className="suggestions">
+          <h2>Try a question</h2>
+          {EXAMPLE_PROMPTS.map(prompt => (
+            <button key={prompt} type="button" onClick={() => {
+              editQuestion(prompt);
+              document.getElementById("ask-question-input")?.focus();
+            }}>{prompt}<CornerDownLeft size={16} aria-hidden="true" /></button>
+          ))}
+        </section>
+      )}
+      <SourceDrawer evidence={drawerEvidence} mode={result?.mode}
+        pack={packs.find(p => p.id === drawerEvidence?.pack_id)} onClose={() => setDrawerEvidence(null)} />
     </div>
   );
 }

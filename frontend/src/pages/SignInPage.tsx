@@ -1,9 +1,10 @@
 import { FormEvent, useState } from "react";
-import { Eye, EyeOff, Lock, LogIn } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, KeyRound, ShieldCheck, UserRound } from "lucide-react";
 import { login } from "../api/auth";
 import { ApiError } from "../api/client";
 import { ErrorState } from "../components/ErrorState";
-import { ShieldLogo } from "../components/ShieldLogo";
+import { About } from "../components/Profile";
+import { Brand } from "../components/ShieldLogo";
 import type { AuthData } from "../types/api";
 
 interface SignInPageProps {
@@ -41,48 +42,47 @@ export function SignInPage({ startupError, onSuccess }: SignInPageProps) {
 
   return (
     <div className="signin-page">
+      <section className="signin-view">
+        <Brand />
+        <div className="signin-intro">
+          <h1>When connectivity disappears,<br /><em>trust shouldn’t.</em></h1>
+          <p>Winter preparedness guidance from signed TrustPacks, right on this device.</p>
+        </div>
+      </section>
       <div className="signin-wrap">
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
-            <ShieldLogo />
-            <div>
-              <h1 style={{ margin: 0, fontSize: 24 }}>KAVACH TrustPack</h1>
-              <p style={{ margin: 0, fontSize: 13, color: "var(--muted)" }}>
-                When connectivity disappears, trust shouldn&apos;t.
-              </p>
-            </div>
-          </div>
-
-          <div className="alert alert-info" role="note">
-            <Lock size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>Local deployment only.</strong> Sign in with a locally initialized account. Public registration is disabled; access is enforced by AWS Cedar on the backend.
-            </div>
-          </div>
-
+        <div className="signin-form">
+          <div className="eyebrow"><ShieldCheck size={17} /> Local account</div>
+          <h2>Sign in to KAVACH</h2>
+          <p>Use the account set up on this device.</p>
           {startupError && <ErrorState code={startupError.code} message={startupError.message} />}
           {error && <ErrorState code={error.code} message={error.message} requestId={error.requestId} />}
 
           <form onSubmit={handleSubmit}>
             <div className="field">
               <label htmlFor="kavach-username">Username</label>
-              <input
-                id="kavach-username"
-                className="input"
-                type="text"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-                disabled={pending}
-              />
+              <div className="input-wrap">
+                <UserRound size={18} aria-hidden="true" />
+                <input
+                  id="kavach-username"
+                  placeholder="Enter your username"
+                  className="input"
+                  type="text"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                  disabled={pending}
+                />
+              </div>
             </div>
 
             <div className="field">
               <label htmlFor="kavach-password">Password</label>
-              <div className="password-wrap">
+              <div className="input-wrap">
+                <KeyRound size={18} aria-hidden="true" />
                 <input
                   id="kavach-password"
+                  placeholder="Enter your password"
                   className="input"
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
@@ -102,11 +102,11 @@ export function SignInPage({ startupError, onSuccess }: SignInPageProps) {
               </div>
             </div>
 
-            <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={pending}>
-              <LogIn size={18} aria-hidden="true" />
-              {pending ? "Signing in..." : "Sign in"}
+            <button type="submit" className="btn btn-primary" disabled={pending}>
+              {pending ? "Signing in…" : "Sign in"} <ArrowRight size={18} aria-hidden="true" />
             </button>
           </form>
+          <About />
         </div>
       </div>
     </div>
