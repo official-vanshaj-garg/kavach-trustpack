@@ -7,7 +7,9 @@ only receives short-lived read snapshots.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
@@ -42,6 +44,18 @@ _EXPECTED_TABLES: dict[str, set[str]] = {
         "id", "occurred_at", "user_id", "action", "outcome", "reason_code",
         "pack_ref", "policy_id", "request_id", "safe_detail",
     },
+}
+
+_REQUIRED_PK_NOTNULL: dict[str, str] = {
+    "users": "id",
+    "sessions": "token_hash",
+}
+
+_REQUIRED_FKS: dict[str, set[str]] = {
+    "sessions": {"users"},
+    "collections": {"packs"},
+    "documents": {"packs"},
+    "chunks": {"documents"},
 }
 
 _SCHEMA_SQL = f"""
@@ -187,9 +201,12 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
         conn.execute("COMMIT;")
-    except Exception:
+    except BaseException:
         if conn.in_transaction:
-            conn.execute("ROLLBACK;")
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
         raise
 
 
@@ -201,37 +218,75 @@ def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         yield conn
     finally:
         if conn.in_transaction:
-            conn.execute("ROLLBACK;")
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
 
 
-def _validate_schema(conn: sqlite3.Connection) -> None:
-    existing = {
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view');"
-        ).fetchall()
-    }
+def _validate_schema(conn: sqlite3.Connection, *, require_all: bool = False) -> None:
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view');"
+    ).fetchall()
+    existing = {row[0]: (row[1] or "") for row in rows}
     if not existing:
+        if require_all:
+            raise sqlite3.DatabaseError("Database schema was not initialized")
         return
+
     uv = conn.execute("PRAGMA user_version;").fetchone()
-    if not uv or (uv[0] != 0 and uv[0] != SCHEMA_USER_VERSION):
+    if not uv or uv[0] not in (0, SCHEMA_USER_VERSION):
         raise sqlite3.DatabaseError("Incompatible database schema version")
+    if require_all and uv[0] != SCHEMA_USER_VERSION:
+        raise sqlite3.DatabaseError("Database schema version mismatch")
+
+    # Reject partial or legacy unversioned tables that lack required constraints.
     for table, expected_cols in _EXPECTED_TABLES.items():
         if table not in existing:
-            if uv[0] != 0:
-                raise sqlite3.DatabaseError(f"Missing required table: {table}")
-            continue
-        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table});").fetchall()}
+            raise sqlite3.DatabaseError(f"Missing required table: {table}")
+        info = conn.execute(f"PRAGMA table_info({table});").fetchall()
+        cols = {row[1] for row in info}
         if not expected_cols.issubset(cols):
             raise sqlite3.DatabaseError(f"Incompatible columns in table: {table}")
+        if table in _REQUIRED_PK_NOTNULL:
+            pk_col = _REQUIRED_PK_NOTNULL[table]
+            pk_rows = [row for row in info if row[1] == pk_col]
+            if not pk_rows or pk_rows[0][3] != 1 or pk_rows[0][5] <= 0:
+                raise sqlite3.DatabaseError(
+                    f"Incompatible primary key constraints on {table}.{pk_col}"
+                )
+        if table in _REQUIRED_FKS:
+            fk_targets = {row[2] for row in conn.execute(f"PRAGMA foreign_key_list({table});").fetchall()}
+            if not _REQUIRED_FKS[table].issubset(fk_targets):
+                raise sqlite3.DatabaseError(f"Missing foreign key constraints on {table}")
+
+    if "fts5" not in existing["chunks_fts"].lower():
+        raise sqlite3.DatabaseError("chunks_fts must be an FTS5 virtual table")
+
+    # Verify unique indexes on packs(publisher_id, collection_id, version) and users(username).
+    for table, required_cols in (
+        ("users", {"username"}),
+        ("packs", {"publisher_id", "collection_id", "version"}),
+        ("documents", {"pack_id", "doc_id"}),
+        ("chunks", {"document_id", "chunk_no"}),
+    ):
+        found = False
+        for idx in conn.execute(f"PRAGMA index_list({table});").fetchall():
+            if idx[2] == 1:  # unique
+                idx_cols = {c[2] for c in conn.execute(f"PRAGMA index_info({idx[1]});").fetchall()}
+                if idx_cols == required_cols:
+                    found = True
+                    break
+        if not found:
+            raise sqlite3.DatabaseError(f"Missing required unique constraint on {table}")
 
 
 def init_db(db_path: Path, *, invalidate_sessions: bool = True) -> None:
     """Create schema if absent, verify compatibility, and close the owned connection."""
     with closing(connect(db_path)) as conn:
-        _validate_schema(conn)
+        _validate_schema(conn, require_all=False)
         conn.executescript(_SCHEMA_SQL)
-        _validate_schema(conn)
+        _validate_schema(conn, require_all=True)
         if invalidate_sessions:
             with write_tx(conn):
                 conn.execute("DELETE FROM sessions;")
@@ -254,6 +309,21 @@ def delete_expired_sessions(conn: sqlite3.Connection, now_iso: str) -> int:
     return cur.rowcount
 
 
+def _extract_signed_payload_unverified(envelope_blob: bytes, expected_digest: str) -> dict[str, Any] | None:
+    """Decode envelope payload and verify its SHA-256 against expected_digest."""
+    try:
+        env = json.loads(envelope_blob.decode("utf-8"))
+        if not isinstance(env, dict) or not isinstance(env.get("payload_b64"), str):
+            return None
+        payload_bytes = base64.b64decode(env["payload_b64"].encode("ascii"), validate=True)
+        if hashlib.sha256(payload_bytes).hexdigest() != expected_digest:
+            return None
+        payload = json.loads(payload_bytes.decode("utf-8"))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
 def rebuild_fts_from_active(
     conn: sqlite3.Connection,
     *,
@@ -262,108 +332,172 @@ def rebuild_fts_from_active(
 ) -> int:
     """Rebuild ``chunks_fts`` solely from verified active, consistent, eligible content.
 
-    Caller owns the ``write_tx(conn)``. Returns the number of indexed chunks.
+    Caller owns the ``write_tx(conn)``. When ``registry`` is provided, verifies
+    Ed25519 signatures, scope, and expiry via ``load_verified_current_packs``.
+    Always validates signed metadata, document fields, and chunk bindings before
+    inserting signed titles and slices.
     """
     conn.execute("DELETE FROM chunks_fts;")
     current_now = now if now is not None else datetime.now(timezone.utc)
 
-    active_packs = conn.execute(
-        """
-        SELECT p.id, p.publisher_id, p.collection_id, p.version, p.key_id,
-               p.access, p.issued_at, p.expires_at, p.payload_digest, p.envelope
-        FROM collections AS col
-        JOIN packs AS p ON p.id = col.current_pack_id
-                       AND p.publisher_id = col.publisher_id
-                       AND p.collection_id = col.collection_id
-                       AND p.version = col.highest_version
-        WHERE NOT EXISTS (
-            SELECT 1 FROM packs AS newer
-            WHERE newer.publisher_id = col.publisher_id
-              AND newer.collection_id = col.collection_id
-              AND newer.version > col.highest_version
-        )
-        ORDER BY p.id;
-        """
-    ).fetchall()
+    if registry is not None:
+        from backend.app.services.trust import load_verified_current_packs
 
-    indexed = 0
-    for pack_row in active_packs:
-        (
-            pack_id, pub_id, col_id, version, key_id,
-            access, issued_at, expires_at, payload_digest, envelope_blob,
-        ) = pack_row
+        verified_packs = load_verified_current_packs(conn, registry, now=current_now)
+        eligible_packs = [p for p in verified_packs if p.active and p.valid and p.documents]
+    else:
+        eligible_packs = []
 
-        exp_dt = _parse_utc_instant(expires_at)
-        iss_dt = _parse_utc_instant(issued_at)
-        if exp_dt is None or iss_dt is None or current_now >= exp_dt or iss_dt >= exp_dt:
-            continue
+    rows_to_insert: list[tuple[int, int, str, str]] = []
 
-        if registry is not None:
-            from backend.app.services.trust import (
-                TrustVerificationError,
-                _new_checks,
-                _verify_envelope_and_payload,
+    if registry is not None:
+        for pack in eligible_packs:
+            pack_rows: list[tuple[int, int, str, str]] = []
+            pack_ok = True
+            for doc in pack.documents:
+                expected_chunks = chunk_text(doc.text)
+                db_chunks = conn.execute(
+                    """
+                    SELECT id, chunk_no, text, start_offset, end_offset
+                    FROM chunks
+                    WHERE document_id = ?
+                    ORDER BY chunk_no;
+                    """,
+                    (doc.document_id,),
+                ).fetchall()
+                if len(db_chunks) != len(expected_chunks):
+                    pack_ok = False
+                    break
+                for db_c, exp_c in zip(db_chunks, expected_chunks):
+                    cid, cno, ctext, cstart, cend = db_c
+                    if (cno, ctext, cstart, cend) != (
+                        exp_c.chunk_no, exp_c.text, exp_c.start_offset, exp_c.end_offset
+                    ):
+                        pack_ok = False
+                        break
+                    pack_rows.append((cid, cid, doc.title, exp_c.text))
+                if not pack_ok:
+                    break
+            if pack_ok:
+                rows_to_insert.extend(pack_rows)
+    else:
+        active_packs = conn.execute(
+            """
+            SELECT p.id, p.publisher_id, p.collection_id, p.version, p.key_id,
+                   p.title, p.access, p.issued_at, p.expires_at, p.payload_digest, p.envelope
+            FROM collections AS col
+            JOIN packs AS p ON p.id = col.current_pack_id
+                           AND p.publisher_id = col.publisher_id
+                           AND p.collection_id = col.collection_id
+                           AND p.version = col.highest_version
+            WHERE NOT EXISTS (
+                SELECT 1 FROM packs AS newer
+                WHERE newer.publisher_id = col.publisher_id
+                  AND newer.collection_id = col.collection_id
+                  AND newer.version > col.highest_version
             )
+            ORDER BY p.id;
+            """
+        ).fetchall()
 
-            try:
-                _env, _pbytes, payload, computed_digest = _verify_envelope_and_payload(
-                    bytes(envelope_blob), registry, now=current_now, checks=_new_checks()
-                )
-            except TrustVerificationError:
+        for pack_row in active_packs:
+            (
+                pack_id, pub_id, col_id, version, key_id,
+                pack_title, access, issued_at, expires_at, payload_digest, envelope_blob,
+            ) = pack_row
+
+            exp_dt = _parse_utc_instant(expires_at)
+            iss_dt = _parse_utc_instant(issued_at)
+            if exp_dt is None or iss_dt is None or current_now >= exp_dt or iss_dt >= exp_dt:
+                continue
+
+            signed_payload = _extract_signed_payload_unverified(bytes(envelope_blob), payload_digest)
+            if signed_payload is None:
                 continue
             if (
-                computed_digest != payload_digest
-                or payload.publisher_id != pub_id
-                or payload.collection_id != col_id
-                or payload.version != version
-                or payload.key_id != key_id
-                or payload.access != access
+                signed_payload.get("publisher_id") != pub_id
+                or signed_payload.get("collection_id") != col_id
+                or signed_payload.get("version") != version
+                or signed_payload.get("key_id") != key_id
+                or signed_payload.get("title") != pack_title
+                or signed_payload.get("access") != access
+                or signed_payload.get("issued_at") != issued_at
+                or signed_payload.get("expires_at") != expires_at
             ):
                 continue
 
-        docs = conn.execute(
-            "SELECT id, title, text, sha256 FROM documents WHERE pack_id = ? ORDER BY id;",
-            (pack_id,),
-        ).fetchall()
+            signed_docs = signed_payload.get("documents")
+            if not isinstance(signed_docs, list):
+                continue
 
-        pack_rows_to_insert: list[tuple[int, int, str, str]] = []
-        pack_ok = True
-        for doc_id, title, text, sha256 in docs:
-            if hashlib.sha256(text.encode("utf-8")).hexdigest() != sha256:
-                pack_ok = False
-                break
-            expected_chunks = chunk_text(text)
-            db_chunks = conn.execute(
+            db_docs = conn.execute(
                 """
-                SELECT id, chunk_no, text, start_offset, end_offset
-                FROM chunks
-                WHERE document_id = ?
-                ORDER BY chunk_no;
+                SELECT id, doc_id, title, source_name, source_url, source_section, text, sha256
+                FROM documents
+                WHERE pack_id = ?
+                ORDER BY id;
                 """,
-                (doc_id,),
+                (pack_id,),
             ).fetchall()
-            if len(db_chunks) != len(expected_chunks):
-                pack_ok = False
-                break
-            for db_c, exp_c in zip(db_chunks, expected_chunks):
-                cid, cno, ctext, cstart, cend = db_c
-                if (cno, ctext, cstart, cend) != (
-                    exp_c.chunk_no, exp_c.text, exp_c.start_offset, exp_c.end_offset
+            if len(db_docs) != len(signed_docs):
+                continue
+
+            pack_rows = []
+            pack_ok = True
+            for db_doc, sdoc in zip(db_docs, signed_docs):
+                doc_id_pk, d_id, d_title, d_sname, d_surl, d_ssec, d_text, d_sha = db_doc
+                if not isinstance(sdoc, dict):
+                    pack_ok = False
+                    break
+                if (d_id, d_title, d_sname, d_surl, d_ssec, d_text, d_sha) != (
+                    sdoc.get("doc_id"), sdoc.get("title"), sdoc.get("source_name"),
+                    sdoc.get("source_url"), sdoc.get("source_section"),
+                    sdoc.get("text"), sdoc.get("sha256"),
                 ):
                     pack_ok = False
                     break
-                pack_rows_to_insert.append((cid, cid, title, exp_c.text))
-            if not pack_ok:
-                break
+                if hashlib.sha256(d_text.encode("utf-8")).hexdigest() != d_sha:
+                    pack_ok = False
+                    break
+                expected_chunks = chunk_text(d_text)
+                db_chunks = conn.execute(
+                    """
+                    SELECT id, chunk_no, text, start_offset, end_offset
+                    FROM chunks
+                    WHERE document_id = ?
+                    ORDER BY chunk_no;
+                    """,
+                    (doc_id_pk,),
+                ).fetchall()
+                if len(db_chunks) != len(expected_chunks):
+                    pack_ok = False
+                    break
+                for db_c, exp_c in zip(db_chunks, expected_chunks):
+                    cid, cno, ctext, cstart, cend = db_c
+                    if (cno, ctext, cstart, cend) != (
+                        exp_c.chunk_no, exp_c.text, exp_c.start_offset, exp_c.end_offset
+                    ):
+                        pack_ok = False
+                        break
+                    pack_rows.append((cid, cid, str(sdoc["title"]), exp_c.text))
+                if not pack_ok:
+                    break
+            if pack_ok:
+                rows_to_insert.extend(pack_rows)
 
-        if pack_ok and pack_rows_to_insert:
-            conn.executemany(
-                "INSERT INTO chunks_fts(rowid, chunk_id, title, text) VALUES (?, ?, ?, ?);",
-                pack_rows_to_insert,
-            )
-            indexed += len(pack_rows_to_insert)
+    if rows_to_insert:
+        conn.executemany(
+            "INSERT INTO chunks_fts(rowid, chunk_id, title, text) VALUES (?, ?, ?, ?);",
+            rows_to_insert,
+        )
 
-    return indexed
+    actual_fts = conn.execute(
+        "SELECT rowid, chunk_id, title, text FROM chunks_fts ORDER BY rowid;"
+    ).fetchall()
+    expected_sorted = sorted(rows_to_insert, key=lambda r: r[0])
+    if actual_fts != expected_sorted:
+        raise sqlite3.DatabaseError("chunks_fts postcondition verification failed")
+    return len(actual_fts)
 
 
 def _sanitize_audit_text(value: str, max_len: int) -> str:

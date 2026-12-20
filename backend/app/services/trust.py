@@ -20,7 +20,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-from backend.app.db import record_audit_event, utc_now_iso, write_tx
+from backend.app.db import format_policy_ids, record_audit_event, utc_now_iso, write_tx
 from backend.app.models import Identifier, PackVersion, VerifiedDoc
 from backend.app.services.retrieval import chunk_text
 
@@ -39,6 +39,85 @@ _DNS_HOST_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
 )
 _CHECK_NAMES = ("signature", "scope", "hashes", "time", "version", "activation")
+
+_SAFE_AUDIT_DETAILS: dict[str, str] = {
+    "ACCEPTED": "Package verified and activated.",
+    "ALREADY_INSTALLED": "Package version already installed.",
+    "MALFORMED_ENVELOPE": "Package envelope rejected.",
+    "PAYLOAD_TOO_LARGE": "Package exceeded size limit.",
+    "UNKNOWN_KEY": "Unknown signing key rejected.",
+    "KEY_DISABLED": "Disabled signing key rejected.",
+    "BAD_SIGNATURE": "Signature verification failed.",
+    "SCHEMA_INVALID": "Signed payload schema invalid.",
+    "KEY_SCOPE_MISMATCH": "Signing key scope mismatch.",
+    "HASH_MISMATCH": "Document SHA-256 mismatch.",
+    "FUTURE_ISSUE": "Package issue timestamp out of window.",
+    "EXPIRED": "Package expired.",
+    "VERSION_ROLLBACK": "Version rollback rejected.",
+    "VERSION_CONFLICT": "Version conflict rejected.",
+    "POLICY_DENIED": "Authorization denied.",
+    "STORAGE_ERROR": "Storage or integrity error during activation.",
+}
+
+
+def _safe_audit_detail(reason_code: str) -> str:
+    return _SAFE_AUDIT_DETAILS.get(reason_code, "Package operation rejected.")
+
+
+def _record_and_verify_audit_event(
+    conn: sqlite3.Connection,
+    *,
+    occurred_at: str,
+    user_id: str,
+    action: str,
+    outcome: str,
+    reason_code: str,
+    pack_ref: str | None,
+    policy_id: Sequence[str] | str | None,
+    request_id: str,
+) -> int:
+    before_count = conn.execute(
+        """
+        SELECT COUNT(*) FROM audit_events
+        WHERE request_id = ? AND action = ? AND outcome = ? AND reason_code = ?;
+        """,
+        (request_id, action, outcome, reason_code),
+    ).fetchone()[0]
+    audit_id = record_audit_event(
+        conn,
+        occurred_at=occurred_at,
+        user_id=user_id,
+        action=action,
+        outcome=outcome,
+        reason_code=reason_code,
+        pack_ref=pack_ref,
+        policy_id=policy_id,
+        request_id=request_id,
+        safe_detail=_safe_audit_detail(reason_code),
+    )
+    after_count = conn.execute(
+        """
+        SELECT COUNT(*) FROM audit_events
+        WHERE request_id = ? AND action = ? AND outcome = ? AND reason_code = ?;
+        """,
+        (request_id, action, outcome, reason_code),
+    ).fetchone()[0]
+    row = conn.execute(
+        """
+        SELECT user_id, action, outcome, reason_code, pack_ref, policy_id, request_id
+        FROM audit_events
+        WHERE id = ?;
+        """,
+        (audit_id,),
+    ).fetchone()
+    expected_policy = format_policy_ids(policy_id)
+    if after_count != before_count + 1 or row != (
+        user_id, action, outcome, reason_code, pack_ref, expected_policy, request_id
+    ):
+        raise TrustVerificationError(
+            503, "STORAGE_ERROR", "Audit event persistence postcondition failed."
+        )
+    return audit_id
 
 CheckState = Literal["passed", "failed", "not_evaluated"]
 
@@ -482,6 +561,8 @@ def verify_and_import_pack(
                         checks,
                     )
 
+            effective_registry = live_registry if registry_path is not None else registry
+
             # DB-R02: Verify collection pointer & retained history consistency before any version/FTS decision.
             cross_ptr = conn.execute(
                 """
@@ -518,7 +599,7 @@ def verify_and_import_pack(
                 ptr_row = conn.execute(
                     """
                     SELECT publisher_id, collection_id, version, payload_digest,
-                           title, access, issued_at, expires_at
+                           title, access, issued_at, expires_at, envelope
                     FROM packs
                     WHERE id = ?;
                     """,
@@ -528,7 +609,10 @@ def verify_and_import_pack(
                     raise TrustVerificationError(
                         503, "STORAGE_ERROR", "Collection pointer does not resolve to an existing package.", checks
                     )
-                ex_pub, ex_col, ex_ver, existing_digest, ex_title, ex_access, ex_issued, ex_expires = ptr_row
+                (
+                    ex_pub, ex_col, ex_ver, existing_digest,
+                    ex_title, ex_access, ex_issued, ex_expires, ex_envelope,
+                ) = ptr_row
                 if (ex_pub, ex_col, ex_ver) != (payload.publisher_id, payload.collection_id, highest_version):
                     raise TrustVerificationError(
                         503, "STORAGE_ERROR", "Collection pointer does not match its identity or high-water mark.", checks
@@ -549,27 +633,90 @@ def verify_and_import_pack(
                     )
                 if payload.version == highest_version:
                     if existing_digest == payload_digest:
-                        # DB-R09: Verify installed cached metadata matches authenticated payload before 200.
-                        doc_count = conn.execute(
-                            "SELECT COUNT(*) FROM documents WHERE pack_id = ?;", (old_pack_id,)
-                        ).fetchone()[0]
+                        # DB-R09: Verify installed envelope, documents, chunks, FTS, and metadata before 200.
+                        try:
+                            _ex_env, _ex_pbytes, ex_payload, ex_computed_digest = _verify_envelope_and_payload(
+                                bytes(ex_envelope), effective_registry, now=activation_now, checks=_new_checks()
+                            )
+                        except TrustVerificationError as exc:
+                            raise TrustVerificationError(
+                                503, "STORAGE_ERROR", "Installed package envelope integrity mismatch.", checks
+                            ) from exc
+
                         if (
-                            ex_title != payload.title
+                            ex_computed_digest != existing_digest
+                            or ex_payload != payload
+                            or ex_title != payload.title
                             or ex_access != payload.access
                             or ex_issued != payload.issued_at
                             or ex_expires != payload.expires_at
-                            or doc_count != len(payload.documents)
                         ):
                             raise TrustVerificationError(
                                 503, "STORAGE_ERROR", "Installed package metadata integrity mismatch.", checks
                             )
+
+                        db_docs = conn.execute(
+                            """
+                            SELECT id, doc_id, title, source_name, source_url, source_section, text, sha256
+                            FROM documents
+                            WHERE pack_id = ?
+                            ORDER BY id;
+                            """,
+                            (old_pack_id,),
+                        ).fetchall()
+                        if len(db_docs) != len(payload.documents):
+                            raise TrustVerificationError(
+                                503, "STORAGE_ERROR", "Installed document count mismatch.", checks
+                            )
+                        for db_doc, signed_doc in zip(db_docs, payload.documents):
+                            doc_pk, d_id, d_title, d_sname, d_surl, d_ssec, d_text, d_sha = db_doc
+                            if (d_id, d_title, d_sname, d_surl, d_ssec, d_text, d_sha) != (
+                                signed_doc.doc_id, signed_doc.title, signed_doc.source_name,
+                                signed_doc.source_url, signed_doc.source_section,
+                                signed_doc.text, signed_doc.sha256,
+                            ):
+                                raise TrustVerificationError(
+                                    503, "STORAGE_ERROR", "Installed document integrity mismatch.", checks
+                                )
+                            expected_chunks = chunk_text(signed_doc.text)
+                            db_chunks = conn.execute(
+                                """
+                                SELECT c.id, c.chunk_no, c.text, c.start_offset, c.end_offset,
+                                       f.chunk_id, f.title, f.text
+                                FROM chunks AS c
+                                LEFT JOIN chunks_fts AS f ON f.rowid = c.id
+                                WHERE c.document_id = ?
+                                ORDER BY c.chunk_no;
+                                """,
+                                (doc_pk,),
+                            ).fetchall()
+                            if len(db_chunks) != len(expected_chunks):
+                                raise TrustVerificationError(
+                                    503, "STORAGE_ERROR", "Installed chunk index integrity mismatch.", checks
+                                )
+                            for db_c, exp_c in zip(db_chunks, expected_chunks):
+                                cid, cno, ctext, cstart, cend, f_cid, f_title, f_text = db_c
+                                if (
+                                    (cno, ctext, cstart, cend) != (
+                                        exp_c.chunk_no, exp_c.text, exp_c.start_offset, exp_c.end_offset
+                                    )
+                                    or f_cid != cid
+                                    or f_title != signed_doc.title
+                                    or f_text != exp_c.text
+                                ):
+                                    raise TrustVerificationError(
+                                        503, "STORAGE_ERROR", "Installed FTS index integrity mismatch.", checks
+                                    )
+
                         checks["version"] = "passed"
-                        record_audit_event(
-                            conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
-                            outcome="accepted", reason_code="ALREADY_INSTALLED",
-                            pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
-                            safe_detail="Package version already installed.",
-                        )
+                        try:
+                            _record_and_verify_audit_event(
+                                conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
+                                outcome="accepted", reason_code="ALREADY_INSTALLED",
+                                pack_ref=pack_ref, policy_id=policy_id, request_id=request_id,
+                            )
+                        except TrustVerificationError as exc:
+                            raise TrustVerificationError(503, "STORAGE_ERROR", exc.message, checks) from exc
                         return ImportOutcome(
                             status_code=200,
                             reason="ALREADY_INSTALLED",
@@ -660,11 +807,15 @@ def verify_and_import_pack(
                 (payload.publisher_id, payload.collection_id, pack_id, payload.version),
             )
 
-            audit_id = record_audit_event(
-                conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
-                outcome="accepted", reason_code="ACCEPTED", pack_ref=pack_ref,
-                policy_id=policy_id, request_id=request_id, safe_detail="Package verified and activated.",
-            )
+            try:
+                _record_and_verify_audit_event(
+                    conn, occurred_at=activation_iso, user_id=user_id, action="ImportPack",
+                    outcome="accepted", reason_code="ACCEPTED", pack_ref=pack_ref,
+                    policy_id=policy_id, request_id=request_id,
+                )
+            except TrustVerificationError as exc:
+                checks["activation"] = "failed"
+                raise TrustVerificationError(503, "STORAGE_ERROR", exc.message, checks) from exc
 
             # DB-R07: Verify all required activation mutations persisted before committing.
             stored_pack = conn.execute(
@@ -686,9 +837,6 @@ def verify_and_import_pack(
                 "JOIN documents d ON d.id = c.document_id WHERE d.pack_id = ?;",
                 (pack_id,),
             ).fetchone()[0]
-            stored_audit = conn.execute(
-                "SELECT 1 FROM audit_events WHERE id = ?;", (audit_id,)
-            ).fetchone()
             if (
                 stored_pack is None
                 or stored_pack[0] != payload_digest
@@ -696,7 +844,6 @@ def verify_and_import_pack(
                 or stored_docs != len(payload.documents)
                 or stored_chunks != expected_chunk_count
                 or stored_fts != expected_chunk_count
-                or stored_audit is None
             ):
                 checks["activation"] = "failed"
                 raise TrustVerificationError(
@@ -755,7 +902,7 @@ def _record_rejection_best_effort(
             record_audit_event(
                 conn, occurred_at=now_iso, user_id=user_id, action="ImportPack",
                 outcome="rejected", reason_code=reason_code, pack_ref=pack_ref,
-                policy_id=policy_id, request_id=request_id, safe_detail=safe_detail,
+                policy_id=policy_id, request_id=request_id, safe_detail=_safe_audit_detail(reason_code),
             )
     except sqlite3.DatabaseError:
         pass

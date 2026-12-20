@@ -302,7 +302,7 @@ def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
         reg_disabled[0]["public_key_b64"] = reg["k1"].public_key_b64
         reg_path.write_text(json.dumps(reg_disabled), encoding="utf-8")
 
-        # DB-R09: Tampered cached metadata fails duplicate import
+        # DB-R09: Tampered cached pack metadata, altered document title, or corrupt envelope fails duplicate import
         with write_tx(conn):
             conn.execute("UPDATE packs SET title = 'tampered' WHERE version = 1;")
         with pytest.raises(TrustVerificationError) as exc_dup:
@@ -311,15 +311,68 @@ def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
         with write_tx(conn):
             conn.execute("UPDATE packs SET title = 'Winter v1' WHERE version = 1;")
 
-        # DB-R05: Altered chunk text is excluded from rebuild_fts_from_active
+        with write_tx(conn):
+            conn.execute("UPDATE documents SET title = 'Altered doc title' WHERE pack_id = 1;")
+        with pytest.raises(TrustVerificationError) as exc_dup_doc:
+            verify_and_import_pack(conn, v1, reg, user_id="reviewer-01", request_id="r-dup-doc", now=NOW)
+        assert exc_dup_doc.value.code == "STORAGE_ERROR"
+        with write_tx(conn):
+            conn.execute("UPDATE documents SET title = 'Fictional winter kit' WHERE pack_id = 1;")
+
+        orig_env = conn.execute("SELECT envelope FROM packs WHERE version = 1;").fetchone()[0]
+        with write_tx(conn):
+            conn.execute("UPDATE packs SET envelope = ? WHERE version = 1;", (sqlite3.Binary(b"{}"),))
+        with pytest.raises(TrustVerificationError) as exc_dup_env:
+            verify_and_import_pack(conn, v1, reg, user_id="reviewer-01", request_id="r-dup-env", now=NOW)
+        assert exc_dup_env.value.code == "STORAGE_ERROR"
+        with write_tx(conn):
+            conn.execute("UPDATE packs SET envelope = ? WHERE version = 1;", (sqlite3.Binary(orig_env),))
+
+        # DB-R05: Altered chunk text OR altered document title is excluded from rebuild_fts_from_active
         with write_tx(conn):
             conn.execute("UPDATE chunks SET text = 'Altered';")
             rebuilt = rebuild_fts_from_active(conn, registry=reg, now=NOW)
         assert rebuilt == 0
         with write_tx(conn):
             conn.execute("UPDATE chunks SET text = 'Original v1 text.';")
+            conn.execute("UPDATE documents SET title = 'Altered doc title' WHERE pack_id = 1;")
+            rebuilt_doc_title = rebuild_fts_from_active(conn, registry=reg, now=NOW)
+        assert rebuilt_doc_title == 0
+        with write_tx(conn):
+            conn.execute("UPDATE documents SET title = 'Fictional winter kit' WHERE pack_id = 1;")
             rebuilt_ok = rebuild_fts_from_active(conn, registry=reg, now=NOW)
         assert rebuilt_ok == 1
+
+        # DB-R01: BaseException inside write_tx rolls back cleanly
+        with pytest.raises(KeyboardInterrupt):
+            with write_tx(conn):
+                conn.execute(
+                    "INSERT INTO audit_events(occurred_at, user_id, action, outcome, reason_code, pack_ref, policy_id, request_id, safe_detail) "
+                    "VALUES ('2026-12-18T12:00:00Z', 'u1', 'Test', 'ok', 'OK', NULL, NULL, 'r-int', 'd');"
+                )
+                raise KeyboardInterrupt
+        assert conn.in_transaction is False
+
+        # DB-R07: Silent trigger suppressing audit insert fails closed on ALREADY_INSTALLED and ACCEPTED
+        with write_tx(conn):
+            conn.execute(
+                """
+                CREATE TRIGGER suppress_audit BEFORE INSERT ON audit_events
+                WHEN NEW.reason_code IN ('ACCEPTED', 'ALREADY_INSTALLED')
+                BEGIN
+                    SELECT RAISE(IGNORE);
+                END;
+                """
+            )
+        with pytest.raises(TrustVerificationError) as exc_aud_dup:
+            verify_and_import_pack(conn, v1, reg, user_id="reviewer-01", request_id="r-sup-dup", now=NOW)
+        assert exc_aud_dup.value.code == "STORAGE_ERROR"
+        with pytest.raises(TrustVerificationError) as exc_aud_acc:
+            verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-sup-acc", now=NOW)
+        assert exc_aud_acc.value.code == "STORAGE_ERROR"
+        assert conn.execute("SELECT highest_version FROM collections;").fetchone()[0] == 1
+        with write_tx(conn):
+            conn.execute("DROP TRIGGER suppress_audit;")
 
         # DB-R02: Retained higher version without collection pointer blocks import
         with write_tx(conn):
@@ -328,7 +381,7 @@ def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
             verify_and_import_pack(conn, v2, reg, user_id="reviewer-01", request_id="r-hist", now=NOW)
         assert exc_hist.value.code == "STORAGE_ERROR"
 
-    # DB-R08: init_db closes file handle (can rename immediately) & rejects incompatible schema
+    # DB-R08: init_db closes file handle (can rename immediately) & rejects incompatible/legacy nullable schema
     renamed = tmp_path / "renamed.sqlite3"
     db_path.rename(renamed)
     bad_db = tmp_path / "bad.sqlite3"
@@ -336,6 +389,62 @@ def test_db_r01_r02_r03_r05_r07_r08_r09_hardening(tmp_path):
         bconn.execute("CREATE TABLE users(id TEXT PRIMARY KEY);")
     with pytest.raises(sqlite3.DatabaseError):
         init_db(bad_db)
+
+    legacy_nullable = tmp_path / "legacy_nullable.sqlite3"
+    with closing(sqlite3.connect(legacy_nullable)) as lconn:
+        lconn.executescript(
+            """
+            CREATE TABLE users(id TEXT PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, role TEXT, enabled INTEGER);
+            CREATE TABLE sessions(token_hash TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), expires_at TEXT, csrf_hash TEXT);
+            CREATE TABLE packs(id INTEGER PRIMARY KEY, publisher_id TEXT, collection_id TEXT, version INTEGER, key_id TEXT, title TEXT, access TEXT, issued_at TEXT, expires_at TEXT, payload_digest TEXT, envelope BLOB, imported_at TEXT, UNIQUE(publisher_id, collection_id, version));
+            CREATE TABLE collections(publisher_id TEXT, collection_id TEXT, current_pack_id INTEGER REFERENCES packs(id), highest_version INTEGER, PRIMARY KEY(publisher_id, collection_id));
+            CREATE TABLE documents(id INTEGER PRIMARY KEY, pack_id INTEGER REFERENCES packs(id), doc_id TEXT, title TEXT, source_name TEXT, source_url TEXT, source_section TEXT, text TEXT, sha256 TEXT, UNIQUE(pack_id, doc_id));
+            CREATE TABLE chunks(id INTEGER PRIMARY KEY, document_id INTEGER REFERENCES documents(id), chunk_no INTEGER, text TEXT, start_offset INTEGER, end_offset INTEGER, UNIQUE(document_id, chunk_no));
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, title, text);
+            CREATE TABLE audit_events(id INTEGER PRIMARY KEY, occurred_at TEXT, user_id TEXT, action TEXT, outcome TEXT, reason_code TEXT, pack_ref TEXT, policy_id TEXT, request_id TEXT, safe_detail TEXT);
+            """
+        )
+    with pytest.raises(sqlite3.DatabaseError):
+        init_db(legacy_nullable)
+
+
+def test_db_r02_two_collection_fts_isolation(tmp_path):
+    from contextlib import closing
+
+    db_path = tmp_path / "two_col.sqlite3"
+    init_db(db_path)
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+    reg = {
+        "k1": TrustedPublisherEntry(
+            publisher_id="demo-publisher",
+            key_id="k1",
+            public_key_b64=pub_b64,
+            allowed_collections=["col-a", "col-b"],
+            allowed_access=["public", "reviewer"],
+            enabled=True,
+        )
+    }
+    a1 = build_signed_pack(
+        {"collection_id": "col-a", "version": 1, "access": "public", "title": "A1", "documents": [{"doc_id": "a", "title": "Doc A1", "source_name": "Demo", "source_url": None, "source_section": "S", "text": "Alpha one text."}]},
+        private_key=priv, key_id="k1", issued_at="2026-12-18T11:00:00Z", expires_at="2027-01-01T00:00:00Z",
+    )
+    a2 = build_signed_pack(
+        {"collection_id": "col-a", "version": 2, "access": "public", "title": "A2", "documents": [{"doc_id": "a", "title": "Doc A2", "source_name": "Demo", "source_url": None, "source_section": "S", "text": "Alpha two text."}]},
+        private_key=priv, key_id="k1", issued_at="2026-12-18T11:30:00Z", expires_at="2027-01-01T00:00:00Z",
+    )
+    b1 = build_signed_pack(
+        {"collection_id": "col-b", "version": 1, "access": "reviewer", "title": "B1", "documents": [{"doc_id": "b", "title": "Doc B1", "source_name": "Demo", "source_url": None, "source_section": "S", "text": "Bravo canary text."}]},
+        private_key=priv, key_id="k1", issued_at="2026-12-18T11:00:00Z", expires_at="2027-01-01T00:00:00Z",
+    )
+    with closing(connect(db_path)) as conn:
+        verify_and_import_pack(conn, a1, reg, user_id="reviewer-01", request_id="r1", now=NOW)
+        verify_and_import_pack(conn, b1, reg, user_id="reviewer-01", request_id="r2", now=NOW)
+        verify_and_import_pack(conn, a2, reg, user_id="reviewer-01", request_id="r3", now=NOW)
+        fts_titles = {row[0] for row in conn.execute("SELECT title FROM chunks_fts;").fetchall()}
+        assert fts_titles == {"Doc A2", "Doc B1"}
 
 
 def test_db_r04_init_demo_preserves_existing_state(tmp_path):
@@ -359,9 +468,9 @@ def test_db_r04_init_demo_preserves_existing_state(tmp_path):
             conn.execute("UPDATE users SET enabled = 0 WHERE id = 'reader-01';")
             conn.execute("INSERT INTO sessions(token_hash, user_id, expires_at, csrf_hash) VALUES ('s1', 'reviewer-01', '2027-01-01T00:00:00Z', 'c1');")
 
-    # Ordinary re-init preserves disabled flags, additional publisher, and active session
+    # Ordinary re-init with matching local key preserves disabled flags, additional publisher, and active session
     init_db(db_path, invalidate_sessions=False)
-    write_trust_registry(reg_path, "C" * 44, replace=False)
+    write_trust_registry(reg_path, "A" * 44, replace=False)
     upsert_demo_users(db_path, reader_password="new", reviewer_password="new", replace_existing=False)
 
     after_entries = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -370,3 +479,8 @@ def test_db_r04_init_demo_preserves_existing_state(tmp_path):
     with closing(connect(db_path)) as conn:
         assert conn.execute("SELECT enabled FROM users WHERE id = 'reader-01';").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM sessions;").fetchone()[0] == 1
+
+    # DB-R04: Mismatched existing key for demo-publisher-key-1 halts without overwriting registry
+    with pytest.raises(ValueError):
+        write_trust_registry(reg_path, "D" * 44, replace=False)
+    assert json.loads(reg_path.read_text(encoding="utf-8"))[0]["public_key_b64"] == "A" * 44

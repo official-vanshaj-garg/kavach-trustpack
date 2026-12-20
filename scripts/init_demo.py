@@ -74,8 +74,16 @@ def write_trust_registry(
         existing = json.loads(registry_path.read_text(encoding="utf-8"))
         if not isinstance(existing, list):
             raise ValueError("Existing trust registry is not a JSON array")
-        if any(isinstance(item, dict) and item.get("key_id") == DEFAULT_KEY_ID for item in existing):
-            return
+        for item in existing:
+            if isinstance(item, dict) and item.get("key_id") == DEFAULT_KEY_ID:
+                if (
+                    item.get("public_key_b64") != public_key_b64
+                    or item.get("publisher_id") != DEFAULT_PUBLISHER_ID
+                ):
+                    raise ValueError(
+                        "Existing trust registry entry for demo-publisher-key-1 conflicts with local key"
+                    )
+                return
         existing.append(default_entry)
         registry_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         return
@@ -162,16 +170,26 @@ def main() -> None:
             candidate = Path(f"{settings.db_path}{suffix}")
             if candidate.exists():
                 candidate.unlink()
-
-    init_db(settings.db_path, invalidate_sessions=bool(args.reset))
-    _, pub_b64 = ensure_publisher_keypair(DEFAULT_KEY_PATH)
-    write_trust_registry(settings.trust_registry_path, pub_b64, replace=bool(args.reset))
-    upsert_demo_users(
-        settings.db_path,
-        reader_password=reader_pw,
-        reviewer_password=reviewer_pw,
-        replace_existing=bool(args.reset),
-    )
+        _, pub_b64 = ensure_publisher_keypair(DEFAULT_KEY_PATH)
+        init_db(settings.db_path, invalidate_sessions=True)
+        write_trust_registry(settings.trust_registry_path, pub_b64, replace=True)
+        upsert_demo_users(
+            settings.db_path,
+            reader_password=reader_pw,
+            reviewer_password=reviewer_pw,
+            replace_existing=True,
+        )
+    else:
+        _, pub_b64 = ensure_publisher_keypair(DEFAULT_KEY_PATH)
+        # Validate registry compatibility BEFORE touching DB or creating users.
+        write_trust_registry(settings.trust_registry_path, pub_b64, replace=False)
+        init_db(settings.db_path, invalidate_sessions=False)
+        upsert_demo_users(
+            settings.db_path,
+            reader_password=reader_pw,
+            reviewer_password=reviewer_pw,
+            replace_existing=False,
+        )
 
     print(f"Initialized DB: {settings.db_path}")
     print(f"Initialized trust registry: {settings.trust_registry_path}")
