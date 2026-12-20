@@ -9,9 +9,9 @@ KAVACH is a winter preparedness companion for one laptop, built for **AWS Winter
 
 ## Using Field Companion
 
-- **Home** shows current authorized collections. Open the account menu for your local role and fictional demo profile. Atlas and Falcon are display names only. AWS Cedar evaluates the real account.
+- **Home** shows current authorized collections in Knowledge Watch. Open the account menu for your local role and fictional demo profile. BAAZ (बाज़) and DHRUV (ध्रुव) are display names only. AWS Cedar evaluates the real account.
 - **Field Guide** opens a knowledge passport with publisher, version, access, expiry and signed documents. **Find Guidance** returns source passages. Choose **Inspect source** to see the evidence receipt and citation offsets.
-- **My Kit** reads the fictional practice checklist from the authorized winter v1 or v2 TrustPack. Checkbox progress lives in memory and clears on sign-out, reload or a checklist change. Unrecognized formats link back to Field Guide.
+- **My Readiness** reads the fictional practice checklist from the authorized winter v1 or v2 TrustPack. Checkbox progress lives in memory and clears on sign-out, reload or a checklist change. Unrecognized formats link back to Field Guide.
 - **Manage Updates** and **Activity History** are reviewer tools. At phone width, open **More** for these tools and sign-out. The responsive view runs in the local browser. There is no Android deployment or LAN listener.
 
 ## What works today
@@ -29,8 +29,8 @@ The [integration results](docs/results.md) document the earlier TrustPack releas
 
 **Honest limits.**
 - **AI is source-only.** Ask returns the cited source passages (`mode: "sources"`), not generated text. Local Gemma selection via Ollama exists in `local_ai.py` but is disabled by default, and no offline model run was verified for this release.
-- **Frontend.** Build the bundled interface locally before launch. Use Node 22 as in CI. Icons and the original mountain illustration are local assets.
-- **Platform testing.** The integrated backend was exercised on macOS and Windows. The Field Companion UI was exercised in Chrome on Windows at 1280×720 and 390×844. A disconnected run on the recording laptop remains unverified.
+- **Frontend.** Icons and the mountain illustration are local assets. Build with Node 22 as in CI, or skip the npm step by downloading `frontend-dist` from a successful [release-check run](https://github.com/official-vanshaj-garg/kavach-trustpack/actions/workflows/release-check.yml) for the exact commit shown by `git rev-parse HEAD`. In a fresh checkout, extract the ZIP into `frontend/dist/` so it contains `index.html` and `assets/` directly. GitHub requires sign-in and retains the artifact for three days.
+- **Platform testing.** The integrated backend was exercised on macOS and Windows. The Field Companion UI was exercised in Chrome on Windows at 1280×720 and 390×844. Before recording, repeat the disconnected walkthrough below on the exact release build.
 
 ## Quick start
 
