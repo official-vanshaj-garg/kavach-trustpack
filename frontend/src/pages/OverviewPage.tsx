@@ -89,7 +89,7 @@ export function OverviewPage({ user, onHealthUpdate, onNavigate, reviewed, onRev
     <div className="home">
       <section className="welcome">
         <div className="eyebrow"><Snowflake size={17} aria-hidden="true" /> Winter preparedness</div>
-        <h1>Welcome back{profile && `, ${profile.name}`}.</h1>
+        <h1>Jai Hind! {profile && <span className="welcome-alias">{profile.name}</span>}</h1>
         <p>When connectivity disappears, trust shouldn’t.</p>
         <button type="button" className="lens-entry" onClick={() => onNavigate("trust")}>
           <ShieldCheck size={17} />Explore TrustLens<ArrowRight size={15} />

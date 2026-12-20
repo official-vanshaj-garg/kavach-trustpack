@@ -16,6 +16,16 @@ html { scroll-padding-top: 88px; }
 }
 .notes-launch { margin-right: 22px; background: var(--mist); }
 .notes-launch:hover { background: #dfebf8; }
+.welcome-alias {
+  margin-inline-start: .35em;
+  padding-inline-start: .65em;
+  border-inline-start: 1px solid var(--glacier);
+  color: var(--steel);
+  font-size: .72em;
+  font-weight: 600;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
 .service-card { display: grid; gap: 8px; width: 100%; background: var(--mist); padding: 12px; border-radius: 10px; }
 .service-card div { display: flex; gap: 8px; justify-content: space-between; }
 .service-card dt { color: var(--muted); }

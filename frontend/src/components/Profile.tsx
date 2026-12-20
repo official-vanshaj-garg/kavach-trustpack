@@ -2,8 +2,8 @@ import type { UserInfo } from "../types/api";
 
 export function demoProfile(user: UserInfo) {
   // These labels never determine the available actions.
-  if (user.id === "reader-01" && user.role === "reader") return { name: "Falcon", masked: "A••• R••", rank: "Sky Cadet", code: "KAV-DEMO-017" };
-  if (user.id === "reviewer-01" && user.role === "reviewer") return { name: "Atlas", masked: "N••• K••", rank: "Frost Lead", code: "KAV-DEMO-001" };
+  if (user.id === "reader-01" && user.role === "reader") return { name: "BAAZ (बाज़)", masked: "A••• R••", rank: "Sky Cadet", code: "KAV-DEMO-017" };
+  if (user.id === "reviewer-01" && user.role === "reviewer") return { name: "DHRUV (ध्रुव)", masked: "N••• K••", rank: "Frost Lead", code: "KAV-DEMO-001" };
   return null;
 }
 
