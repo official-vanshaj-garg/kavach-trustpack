@@ -22,8 +22,7 @@ jobs:
       - name: Install pinned Cedar CLI (checksum-verified)
         run: python scripts/install_cedar.py
       - name: Backend tests (real Cedar, real SQLite)
-        env:
-          KAVACH_CEDAR_BIN: ./tools/cedar/cedar
+        # Tests locate tools/cedar/cedar themselves (absolute path).
         run: python -m pytest backend/tests -q -p no:cacheprovider
 
   frontend:
