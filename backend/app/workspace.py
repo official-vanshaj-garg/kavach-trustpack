@@ -49,12 +49,23 @@ _IMPORT_CODES = {
 _CHECK_STATES = {"passed", "failed", "not_evaluated"}
 
 
+@dataclass(frozen=True)
+class _AuditEvent:
+    user_id: str
+    action: Action
+    outcome: str
+    reason: str
+    policy_ids: tuple[str, ...]
+    detail: str
+
+
 class AppError(Exception):
     """A fixed public error. Only allowlisted codes and messages reach the client."""
 
     def __init__(self, status: int, code: str, message: str, checks: dict | None = None) -> None:
         super().__init__(code)
         self.status, self.code, self.message, self.checks = status, code, message, checks
+        self.audit: _AuditEvent | None = None
 
 
 def _denied() -> AppError:
@@ -78,6 +89,10 @@ def _invalid() -> AppError:
 
 
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+    # A decision can fail inside a read snapshot or the activation transaction.
+    # Write only after the owner's context has unwound. Never serialize this event.
+    if exc.audit is not None:
+        await run_in_threadpool(_audit, request.app.state.runtime, request, exc.audit)
     error: dict[str, Any] = {"code": exc.code, "message": exc.message}
     if exc.checks is not None:
         error["checks"] = exc.checks
@@ -107,37 +122,34 @@ def _principal(user: auth.AuthenticatedUser) -> CedarUser:
     return CedarUser(user.id, user.role)
 
 
-def _authorize(rt: Runtime, user: auth.AuthenticatedUser, action: Action, resource) -> Decision:
+def _authorize(rt: Runtime, user: auth.AuthenticatedUser, action: Action, resource,
+               *, filter_only: bool = False) -> Decision:
     try:
-        return rt.authorizer.authorize(_principal(user), action, resource)
+        decision = rt.authorizer.authorize(_principal(user), action, resource)
     except CedarError:
-        raise _cedar_error() from None
+        error = _cedar_error()
+        error.audit = _AuditEvent(user.id, action, "error", error.code, (), error.message)
+        raise error from None
+    # Filtering a global list is not a denial of the user's request.
+    if not decision.allowed and not filter_only:
+        error = _not_found() if isinstance(resource, CedarPack) else _denied()
+        error.audit = _AuditEvent(user.id, action, "denied", "POLICY_DENIED",
+                                  decision.policy_ids, "Authorization denied.")
+        raise error
+    return decision
 
 
-def _audit(rt: Runtime, request: Request, user_id: str | None, action: str, outcome: str,
-           reason: str, policy_ids: tuple[str, ...] = (), detail: str = "Authorization denied.") -> None:
-    """Best-effort safe audit row. A failed audit write never turns a denial into a grant."""
+def _audit(rt: Runtime, request: Request, event: _AuditEvent) -> None:
+    """Best effort for rejected requests only. Acceptance stays in the import transaction."""
     try:
         with closing(rt.connect()) as conn, db.write_tx(conn):
             db.record_audit_event(
-                conn, occurred_at=db.utc_now_iso(rt.clock()), user_id=user_id, action=action,
-                outcome=outcome, reason_code=reason, pack_ref=None, policy_id=policy_ids,
-                request_id=request.state.request_id, safe_detail=detail,
+                conn, occurred_at=db.utc_now_iso(rt.clock()), user_id=event.user_id, action=event.action.value,
+                outcome=event.outcome, reason_code=event.reason, pack_ref=None, policy_id=event.policy_ids,
+                request_id=request.state.request_id, safe_detail=event.detail,
             )
     except (sqlite3.Error, ValueError, OSError):
         pass
-
-
-def _require_workspace(rt: Runtime, request: Request, user: auth.AuthenticatedUser, action: Action) -> Decision:
-    try:
-        decision = rt.authorizer.authorize(_principal(user), action, CedarWorkspace())
-    except CedarError:
-        _audit(rt, request, user.id, action.value, "error", "CEDAR_ERROR", detail="Authorization engine unavailable.")
-        raise _cedar_error() from None
-    if not decision.allowed:
-        _audit(rt, request, user.id, action.value, "denied", "POLICY_DENIED", decision.policy_ids)
-        raise _denied()
-    return decision
 
 
 def _registry(rt: Runtime) -> dict:
@@ -235,7 +247,9 @@ def _acquire(rt: Runtime, request: Request, user: auth.AuthenticatedUser, explic
                     continue
                 if not (p.active and p.valid):
                     continue
-                if _authorize(rt, user, Action.QUERY_PACK, _cedar_pack(p)).allowed:
+                if _authorize(
+                    rt, user, Action.QUERY_PACK, _cedar_pack(p), filter_only=explicit is None
+                ).allowed:
                     selected.append(p)
             if explicit is not None and not selected:
                 raise _not_found()
@@ -290,40 +304,50 @@ def health(request: Request, rt: Rt) -> JSONResponse:
     })
 
 
-@router.get("/packs")
-def list_packs(request: Request, rt: Rt, session: Session) -> JSONResponse:
-    user = session.user
-    _require_workspace(rt, request, user, Action.LIST_PACKS)
+def _library_snapshot(rt: Runtime, wanted: int | None) -> list[trust.VerifiedPackRecord]:
     registry = _registry(rt)
     try:
         with closing(rt.connect()) as conn, db.read_snapshot(conn):
             records = _current_records(rt, conn, registry)
     except sqlite3.Error:
         raise _storage_error() from None
-    visible = [
-        p for p in records
-        if p.active and p.valid and _authorize(rt, user, Action.VIEW_PACK, _cedar_pack(p)).allowed
-    ]
-    api.current_session(request, rt.auth)
+    return [p for p in records if p.active and p.valid and (wanted is None or p.pack_id == wanted)]
+
+
+def _library_view(rt: Runtime, request: Request, user: auth.AuthenticatedUser,
+                  wanted: int | None = None) -> list[trust.VerifiedPackRecord]:
+    # A signed update may commit during ViewPack. Compare complete verified
+    # records in a new snapshot, and authorize a changed view at most once more.
+    for _ in range(2):
+        if wanted is None:
+            _authorize(rt, user, Action.LIST_PACKS, CedarWorkspace())
+        records = _library_snapshot(rt, wanted)
+        if wanted is not None and not records:
+            raise _not_found()
+        visible = [
+            p for p in records
+            if _authorize(rt, user, Action.VIEW_PACK, _cedar_pack(p), filter_only=wanted is None).allowed
+        ]
+        fresh_user = api.current_session(request, rt.auth).user
+        if fresh_user.id != user.id:
+            raise auth.InvalidSession()
+        if fresh_user.role == user.role and records == _library_snapshot(rt, wanted):
+            return visible
+        user = fresh_user
+    raise AppError(409, "RESULT_STALE", "Results changed. Please retry.")
+
+
+@router.get("/packs")
+def list_packs(request: Request, rt: Rt, session: Session) -> JSONResponse:
+    visible = _library_view(rt, request, session.user)
     return _ok(request, {"packs": [_summary(p) for p in visible]})
 
 
 @router.get("/packs/{pack_id}/documents")
 def pack_documents(pack_id: str, request: Request, rt: Rt, session: Session) -> JSONResponse:
-    user = session.user
     if not _POSITIVE_ID.fullmatch(pack_id):
         raise _not_found()
-    wanted = int(pack_id)
-    registry = _registry(rt)
-    try:
-        with closing(rt.connect()) as conn, db.read_snapshot(conn):
-            records = _current_records(rt, conn, registry)
-    except sqlite3.Error:
-        raise _storage_error() from None
-    match = next((p for p in records if p.pack_id == wanted and p.active and p.valid), None)
-    if match is None or not _authorize(rt, user, Action.VIEW_PACK, _cedar_pack(match)).allowed:
-        raise _not_found()
-    api.current_session(request, rt.auth)
+    match, = _library_view(rt, request, session.user, int(pack_id))
     return _ok(request, {
         "pack_id": match.pack_id,
         "version": match.version,
@@ -389,7 +413,7 @@ async def ask(request: Request, rt: Rt, user: Mutator) -> JSONResponse:
 @router.get("/audit")
 def audit(request: Request, rt: Rt, session: Session) -> JSONResponse:
     user = session.user
-    _require_workspace(rt, request, user, Action.VIEW_AUDIT)
+    _authorize(rt, user, Action.VIEW_AUDIT, CedarWorkspace())
     params = request.query_params.multi_items()
     keys = [k for k, _ in params]
     if len(keys) != len(set(keys)) or not set(keys) <= {"limit", "before_id"}:
@@ -411,8 +435,7 @@ def audit(request: Request, rt: Rt, session: Session) -> JSONResponse:
         raise _invalid() from None
     except sqlite3.Error:
         raise _storage_error() from None
-    if not _authorize(rt, api.current_session(request, rt.auth).user, Action.VIEW_AUDIT, CedarWorkspace()).allowed:
-        raise _denied()
+    _authorize(rt, api.current_session(request, rt.auth).user, Action.VIEW_AUDIT, CedarWorkspace())
     return _ok(request, {
         "events": [
             {
@@ -426,23 +449,30 @@ def audit(request: Request, rt: Rt, session: Session) -> JSONResponse:
     })
 
 
-async def _bounded_multipart(request: Request, max_file: int) -> bytes:
-    """Bound the entire body, then parse exactly one `file` part and nothing else."""
-    types = request.headers.getlist("content-type")
+def _declared_upload_length(request: Request) -> int | None:
+    """Reject known transport overflow without reading the body or evaluating policy."""
     lengths = request.headers.getlist("content-length")
-    if len(types) != 1 or not _MULTIPART_TYPE.fullmatch(types[0]) or "content-encoding" in request.headers:
-        raise AppError(400, "MALFORMED_ENVELOPE", "Upload must be one multipart file field.")
     if lengths:
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
             raise AppError(400, "MALFORMED_ENVELOPE", "Upload must be one multipart file field.")
-        if int(lengths[0]) > MULTIPART_CAP:
+        length = int(lengths[0])
+        if length > MULTIPART_CAP:
             raise AppError(413, "PAYLOAD_TOO_LARGE", "Package exceeds the upload limit.")
+        return length
+    return None
+
+
+async def _bounded_multipart(request: Request, max_file: int, declared: int | None) -> bytes:
+    """Count actual bytes even with Content-Length, then parse one file field."""
+    types = request.headers.getlist("content-type")
+    if len(types) != 1 or not _MULTIPART_TYPE.fullmatch(types[0]) or "content-encoding" in request.headers:
+        raise AppError(400, "MALFORMED_ENVELOPE", "Upload must be one multipart file field.")
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MULTIPART_CAP:
             raise AppError(413, "PAYLOAD_TOO_LARGE", "Package exceeds the upload limit.")
         body.extend(chunk)
-    if lengths and len(body) != int(lengths[0]):
+    if declared is not None and len(body) != declared:
         raise AppError(400, "MALFORMED_ENVELOPE", "Upload must be one multipart file field.")
 
     async def stream():
@@ -467,17 +497,22 @@ async def _bounded_multipart(request: Request, max_file: int) -> bytes:
 
 @router.post("/packs/import")
 async def import_pack(request: Request, rt: Rt, user: Mutator) -> JSONResponse:
+    declared = _declared_upload_length(request)
     # ImportPack is decided before any byte of the body is read or parsed.
-    decision = await run_in_threadpool(_require_workspace, rt, request, user, Action.IMPORT_PACK)
-    raw = await _bounded_multipart(request, min(rt.settings.max_upload_bytes, 1_048_576))
+    decision = await run_in_threadpool(_authorize, rt, user, Action.IMPORT_PACK, CedarWorkspace())
+    try:
+        raw = await _bounded_multipart(request, min(rt.settings.max_upload_bytes, 1_048_576), declared)
+    except AppError as exc:
+        exc.audit = _AuditEvent(user.id, Action.IMPORT_PACK, "rejected", exc.code,
+                                decision.policy_ids, "Upload rejected.")
+        raise
 
     def run():
         def recheck():
             fresh = api.current_session(request, rt.auth).user
             if (fresh.id, fresh.role) != (user.id, user.role):
                 raise auth.InvalidSession()
-            if not _authorize(rt, fresh, Action.IMPORT_PACK, CedarWorkspace()).allowed:
-                raise _denied()
+            _authorize(rt, fresh, Action.IMPORT_PACK, CedarWorkspace())
 
         registry = _registry(rt)
         try:

@@ -341,3 +341,118 @@ def test_static_ui_served_same_origin(settings, tmp_path, monkeypatch):
         assert "KAVACH" in c.get("/").text
         assert "javascript" in c.get("/assets/app.js").headers["content-type"]
         assert c.get("/api/v1/unknown").json()["error"]["code"] == "NOT_FOUND"
+
+
+def test_explicit_pack_denials_are_audited_without_identifying_the_pack(app, settings, signed):
+    out, _ = signed
+    rev = login(app, "demo-reviewer")
+    installed = upload(app, rev, out / "reviewer-training-v1.kavach")
+    pack_id = installed.json()["data"]["pack"]["id"]
+    app.cookies.clear()
+    rd = login(app, "demo-reader")
+    missing = app.get("/api/v1/packs/999999/documents")
+    assert missing.status_code == 404
+    responses = [
+        ("ViewPack", app.get(f"/api/v1/packs/{pack_id}/documents")),
+        ("QueryPack", app.post("/api/v1/search", headers=rd, json={"query": CANARY, "pack_id": pack_id})),
+        ("QueryPack", app.post("/api/v1/ask", headers=rd, json={"question": CANARY, "pack_id": pack_id})),
+    ]
+    for action, response in responses:
+        assert response.status_code == 404
+        assert response.json()["error"] == missing.json()["error"]
+        request_id = response.headers["X-Request-ID"]
+        with closing(sqlite3.connect(settings.db_path)) as conn:
+            events = conn.execute(
+                "SELECT user_id, action, outcome, reason_code, policy_id, pack_ref, safe_detail "
+                "FROM audit_events WHERE request_id = ?", (request_id,),
+            ).fetchall()
+        assert len(events) == 1
+        assert events[0][:6] == ("reader-01", action, "denied", "POLICY_DENIED", None, None)
+        assert CANARY not in events[0][6]
+
+    # Global filtering and nonexistent IDs are not rejected Cedar requests.
+    assert app.get("/api/v1/packs").json()["data"]["packs"] == []
+    assert app.post("/api/v1/search", headers=rd, json={"query": CANARY}).json()["data"]["hits"] == []
+    assert rows(settings, "SELECT COUNT(*) FROM audit_events WHERE outcome='denied'") == [(3,)]
+
+
+def test_rejected_multipart_has_one_safe_import_event(app, settings):
+    rev = login(app, "demo-reviewer")
+    response = app.post("/api/v1/packs/import", headers=rev, files={"other": ("invalid", b"unused")})
+    assert response.status_code == 400
+    assert "checks" not in response.json()["error"]
+    assert rows(settings, "SELECT action, outcome, reason_code, policy_id, request_id, pack_ref FROM audit_events") == [
+        ("ImportPack", "rejected", "MALFORMED_ENVELOPE", "workspace-reviewer",
+         response.headers["X-Request-ID"], None)
+    ]
+    assert rows(settings, "SELECT COUNT(*) FROM packs") == [(0,)]
+
+
+def test_query_engine_failure_audited_after_snapshot(app, settings, signed):
+    out, _ = signed
+    rev = login(app, "demo-reviewer")
+    assert upload(app, rev, out / "winter-public-v1.kavach").status_code == 201
+    rt = app.app.state.runtime
+    rt.authorizer = cedar_module.CedarAuthorizer(
+        "missing-cedar-on-release", settings.policy_path, settings.schema_path
+    )
+    response = app.post("/api/v1/search", headers=rev, json={"query": "layers"})
+    assert response.status_code == 503 and response.json()["error"]["code"] == "CEDAR_ERROR"
+    assert rows(settings, "SELECT action, reason_code, policy_id, request_id FROM audit_events WHERE outcome='error'") == [
+        ("QueryPack", "CEDAR_ERROR", None, response.headers["X-Request-ID"])
+    ]
+
+
+@pytest.mark.parametrize("actor", ["demo-reader", "demo-reviewer"])
+def test_declared_multipart_overflow_stops_before_cedar(app, settings, actor, monkeypatch):
+    headers = login(app, actor)
+    calls = []
+    engine = app.app.state.runtime.authorizer
+    real = engine.authorize
+
+    def observe(principal, action, resource):
+        calls.append(action)
+        return real(principal, action, resource)
+
+    monkeypatch.setattr(engine, "authorize", observe)
+    response = app.post("/api/v1/packs/import", headers=headers, files={"file": ("test", b"x" * 1_114_113)})
+    assert response.status_code == 413 and response.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert calls == []
+    assert rows(settings, "SELECT COUNT(*) FROM audit_events") == [(0,)]
+
+
+@pytest.mark.parametrize("documents", [False, True], ids=["list", "documents"])
+def test_library_rechecks_supersession_before_release(app, settings, signed, monkeypatch, documents):
+    from backend.app.services import trust
+
+    out, _ = signed
+    headers = login(app, "demo-reviewer")
+    installed = upload(app, headers, out / "winter-public-v1.kavach")
+    v1_id = installed.json()["data"]["pack"]["id"]
+    rt = app.app.state.runtime
+    real = rt.authorizer.authorize
+    updates = []
+
+    def publish_after_view(principal, action, resource):
+        decision = real(principal, action, resource)
+        if action == cedar_module.Action.VIEW_PACK and not updates:
+            with closing(rt.connect()) as conn:
+                outcome = trust.verify_and_import_pack(
+                    conn, (out / "winter-public-v2.kavach").read_bytes(),
+                    trust.load_trust_registry(settings.trust_registry_path),
+                    user_id="reviewer-01", request_id="update-during-view",
+                    registry_path=settings.trust_registry_path, clock=rt.clock,
+                )
+            updates.append(outcome.pack.id)
+        return decision
+
+    monkeypatch.setattr(rt.authorizer, "authorize", publish_after_view)
+    path = f"/api/v1/packs/{v1_id}/documents" if documents else "/api/v1/packs"
+    response = app.get(path)
+    assert len(updates) == 1 and updates[0] != v1_id
+    if documents:
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND" and "data" not in response.json()
+    else:
+        assert response.status_code == 200
+        assert [(p["id"], p["version"]) for p in response.json()["data"]["packs"]] == [(updates[0], 2)]
